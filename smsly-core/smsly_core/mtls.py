@@ -416,22 +416,30 @@ def start_svid_watcher(
     interval_s: float = 300.0,
     threshold_s: int = REFRESH_THRESHOLD_SECONDS,
 ) -> threading.Event:
-    """Background watchdog: calls `on_stale()` when the SVID needs refresh.
+    """Background watchdog: calls `on_stale()` when the SVID rotates or nears expiry.
 
     Intended for :8443 listeners (rebuild server context / graceful restart)
-    and long-lived pools. Callback exceptions are logged, never raised.
-    Returns a stop Event (set it to terminate the thread).
+    and long-lived pools. Tracks the SVID tag observed at startup so disk
+    rotations trigger an immediate reload (otherwise checking only on-disk
+    expiry misses rotations and lets the in-memory cert expire). Callback
+    exceptions are logged, never raised. Returns a stop Event.
     """
     stop = threading.Event()
+    loaded_tag = build_tag()
 
     def _loop() -> None:
+        nonlocal loaded_tag
         while not stop.wait(interval_s):
             try:
-                if _uncached_expiring_soon(threshold_s) or (
-                    _svid_files_present() is False and build_tag() != ""
+                current_tag = build_tag()
+                rotated = bool(current_tag) and current_tag != loaded_tag
+                if rotated or _uncached_expiring_soon(threshold_s) or (
+                    _svid_files_present() is False and current_tag != ""
                 ):
                     try:
                         on_stale()
+                        if current_tag:
+                            loaded_tag = current_tag
                     except Exception as e:
                         logger.warning("svid_watcher_callback_failed error=%s", e)
             except Exception as e:

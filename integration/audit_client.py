@@ -94,6 +94,75 @@ SERVICE_NAME = os.getenv("SERVICE_NAME", "unknown-service")
 SERVICE_SECRET = os.getenv("SERVICE_SECRET", "")
 
 
+def _resolve_svid_paths() -> Optional[tuple[str, str, str]]:
+    """Locate (cert, key, bundle) SVID paths, preferring per-service SPIFFE_SVID_DIR."""
+    try:
+        from smsly_core.mtls import _resolve_svid_files
+        triple = _resolve_svid_files()
+        if triple:
+            return tuple(str(p) for p in triple)  # type: ignore[return-value]
+    except Exception:
+        pass
+
+    env_dir = os.getenv("SPIFFE_SVID_DIR", "").strip()
+    env_cert = os.getenv("SPIFFE_SVID_CERT_PATH", "").strip()
+    env_key = os.getenv("SPIFFE_SVID_KEY_PATH", "").strip()
+    env_bundle = os.getenv("SPIFFE_BUNDLE_PATH", "").strip()
+
+    candidates: List[tuple[str, str, str]] = []
+    if env_dir and os.path.normpath(env_dir) != os.path.normpath("/opt/spire/svids"):
+        for c, k, b in (("cert.pem", "key.pem", "bundle.pem"), ("svid.0.pem", "svid.0.key", "bundle.0.pem")):
+            candidates.append((os.path.join(env_dir, c), os.path.join(env_dir, k), os.path.join(env_dir, b)))
+    if env_cert and env_key and env_bundle:
+        candidates.append((env_cert, env_key, env_bundle))
+    for d in (env_dir or "/opt/spire/svids", "/opt/spire/svids"):
+        for c, k, b in (("cert.pem", "key.pem", "bundle.pem"), ("svid.0.pem", "svid.0.key", "bundle.0.pem")):
+            candidates.append((os.path.join(d, c), os.path.join(d, k), os.path.join(d, b)))
+
+    for triple in candidates:
+        if all(os.path.isfile(p) for p in triple):
+            return triple
+    return None
+
+
+def _svid_signature() -> Optional[tuple[tuple[str, int, int], ...]]:
+    """Return stat signature (path, mtime_ns, size) for active SVID files."""
+    paths = _resolve_svid_paths()
+    if paths is None:
+        return None
+    try:
+        return tuple((p, st.st_mtime_ns, st.st_size) for p in paths for st in (os.stat(p),))
+    except OSError:
+        return None
+
+
+def _is_tls_cert_error(exc: BaseException) -> bool:
+    """True when an httpx/SSL exception chain indicates an expired or mismatched SVID."""
+    import ssl as _ssl
+    cur: Optional[BaseException] = exc
+    for _ in range(8):
+        if cur is None:
+            break
+        if isinstance(cur, _ssl.SSLError):
+            return True
+        msg = (str(cur) or "").lower()
+        if any(
+            token in msg
+            for token in (
+                "certificate_verify_failed",
+                "certificate has expired",
+                "certificate expired",
+                "unknown ca",
+                "bad certificate",
+                "tlsv1 alert",
+                "ssl:",
+            )
+        ):
+            return True
+        cur = cur.__cause__ or cur.__context__
+    return False
+
+
 def _svid_ssl_context():
     """SPIFFE client-cert context from fetched SVID files (stdlib only).
 
@@ -101,34 +170,7 @@ def _svid_ssl_context():
     expired shared-volume leaf certs are skipped when valid SVIDs exist.
     """
     import ssl as _ssl
-    resolved = None
-    try:
-        from smsly_core.mtls import _resolve_svid_files
-        triple = _resolve_svid_files()
-        if triple:
-            resolved = tuple(str(p) for p in triple)
-    except Exception:
-        resolved = None
-
-    if resolved is None:
-        env_cert = os.getenv("SPIFFE_SVID_CERT_PATH", "")
-        env_key = os.getenv("SPIFFE_SVID_KEY_PATH", "")
-        env_bundle = os.getenv("SPIFFE_BUNDLE_PATH", "")
-        env_dir = os.getenv("SPIFFE_SVID_DIR", "/opt/spire/svids")
-        candidates = []
-        if env_dir and env_dir != "/opt/spire/svids":
-            for c, k, b in (("cert.pem", "key.pem", "bundle.pem"), ("svid.0.pem", "svid.0.key", "bundle.0.pem")):
-                candidates.append((os.path.join(env_dir, c), os.path.join(env_dir, k), os.path.join(env_dir, b)))
-        if env_cert and env_key and env_bundle:
-            candidates.append((env_cert, env_key, env_bundle))
-        for d in (env_dir, "/opt/spire/svids"):
-            for c, k, b in (("cert.pem", "key.pem", "bundle.pem"), ("svid.0.pem", "svid.0.key", "bundle.0.pem")):
-                candidates.append((os.path.join(d, c), os.path.join(d, k), os.path.join(d, b)))
-        for triple in candidates:
-            if all(os.path.isfile(p) for p in triple):
-                resolved = triple
-                break
-
+    resolved = _resolve_svid_paths()
     if resolved is None:
         return None
     cert, key, bundle = resolved
@@ -396,6 +438,7 @@ class AuditClient:
     def __init__(self):
         self._http: Optional[httpx.AsyncClient] = None
         self._http_created: float = 0
+        self._svid_sig: Optional[tuple[tuple[str, int, int], ...]] = None
         self._circuit = CircuitBreaker()
         self._buffer = FallbackBuffer()
         self._batch: List[AuditEvent] = []
@@ -406,6 +449,7 @@ class AuditClient:
 
     def _open_client(self) -> None:
         """(Re)build the HTTP pool. SVID client certs first, legacy fallback."""
+        self._svid_sig = _svid_signature()
         _svid_ctx = _svid_ssl_context()
         if _svid_ctx is not None:
             _verify = _svid_ctx
@@ -421,18 +465,26 @@ class AuditClient:
         )
         self._http_created = time.time()
 
-    async def _maybe_rotate_client(self) -> None:
-        """Rebuild the pool past half the SVID TTL (1h): a static client
-        would otherwise present an expired cert within the hour."""
-        if self._http is None:
-            self._open_client()
-            return
-        if time.time() - self._http_created > 1800:
+    async def _rebuild_client(self) -> None:
+        """Close the current HTTP pool and rebuild with fresh SVID material."""
+        if self._http is not None:
             try:
                 await self._http.aclose()
             except Exception:
                 pass
+        self._open_client()
+
+    async def _maybe_rotate_client(self) -> None:
+        """Rebuild the pool immediately when SVID files rotate on disk or past half TTL."""
+        if self._http is None:
             self._open_client()
+            return
+        current_sig = _svid_signature()
+        svid_changed = current_sig is not None and current_sig != self._svid_sig
+        if svid_changed or (time.time() - self._http_created > 1800):
+            if svid_changed:
+                logger.info("audit_svid_rotated_reloading_client service=%s", self._service_name)
+            await self._rebuild_client()
 
     # ---- Lifecycle ----
 
@@ -588,24 +640,35 @@ class AuditClient:
             "X-Service-Signature": signature,
         }
 
-        try:
-            assert self._http is not None
-            response = await self._http.post(
-                AUDIT_URL,
-                content=body,
-                headers=headers,
-            )
+        for attempt in range(2):
+            try:
+                assert self._http is not None
+                response = await self._http.post(
+                    AUDIT_URL,
+                    content=body,
+                    headers=headers,
+                )
 
-            if response.status_code < 400:
-                self._circuit.record_success()
-                return True
+                if response.status_code < 400:
+                    self._circuit.record_success()
+                    return True
 
-            logger.warning("audit_batch_rejected status=%s", response.status_code)
-            self._circuit.record_failure()
+                logger.warning("audit_batch_rejected status=%s", response.status_code)
+                self._circuit.record_failure()
+                break
 
-        except httpx.RequestError as e:
-            logger.warning("audit_batch_send_failed error=%s", str(e))
-            self._circuit.record_failure()
+            except httpx.RequestError as e:
+                if attempt == 0 and _is_tls_cert_error(e):
+                    logger.warning(
+                        "audit_tls_error_rebuilding_client service=%s error=%s",
+                        self._service_name,
+                        str(e),
+                    )
+                    await self._rebuild_client()
+                    continue
+                logger.warning("audit_batch_send_failed error=%s", str(e))
+                self._circuit.record_failure()
+                break
 
         # Fallback: buffer locally
         for ev in events:
