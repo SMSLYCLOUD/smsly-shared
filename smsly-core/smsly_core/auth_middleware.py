@@ -66,12 +66,20 @@ class AuthMiddleware(BaseHTTPMiddleware):
             )
 
     async def dispatch(self, request: Request, call_next) -> Response:
-        # Health endpoints bypass auth (needed for orchestrators)
-        if request.url.path in ("/health", "/ready", "/metrics", "/"):
-            return await call_next(request)
-
-        # Internal-only endpoints (K8s probes, inter-service status)
-        if request.url.path in ("/internal/health", "/internal/ready"):
+        # Health & public OIDC/JWKS discovery endpoints bypass auth
+        if request.url.path in (
+            "/health",
+            "/ready",
+            "/metrics",
+            "/",
+            "/internal/health",
+            "/internal/ready",
+            "/.well-known/jwks.json",
+            "/.well-known/openid-configuration",
+            "/.well-known/openapi.json",
+            "/v1/jwks",
+            "/openapi.json",
+        ):
             return await call_next(request)
 
         import os
