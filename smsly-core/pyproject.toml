@@ -24,6 +24,7 @@ dependencies = [
     "filetype>=1.2.0",
     "puremagic>=1.28",
     "boto3>=1.34.0",
+    "cryptography>=42.0.0",
 ]
 
 [project.optional-dependencies]

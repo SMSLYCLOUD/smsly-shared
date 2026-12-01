@@ -86,10 +86,23 @@ def is_spire_available() -> bool:
         return False
 
 
+def _cert_dates_via_stdlib(cert_path: Path) -> tuple[datetime, datetime]:
+    """Parse X.509 notBefore/notAfter via Python stdlib OpenSSL without cryptography."""
+    decoded = ssl._ssl._test_decode_cert(str(cert_path))  # type: ignore[attr-defined]
+    nb = datetime.fromtimestamp(ssl.cert_time_to_seconds(decoded["notBefore"]), tz=timezone.utc)
+    na = datetime.fromtimestamp(ssl.cert_time_to_seconds(decoded["notAfter"]), tz=timezone.utc)
+    return nb, na
+
+
 def _is_cert_valid_now(cert_path: Path) -> bool:
     """Return True ONLY when the leaf cert parses cleanly and is currently valid (fail-closed)."""
     try:
-        from cryptography import x509 as _x509
+        try:
+            from cryptography import x509 as _x509
+        except ImportError:
+            nb, na = _cert_dates_via_stdlib(cert_path)
+            now = datetime.now(timezone.utc)
+            return nb <= now < na
 
         data = cert_path.read_bytes()
         try:
@@ -326,9 +339,14 @@ def _svid_cert_path() -> Path:
 def get_svid_not_after() -> Optional[datetime]:
     """Expiry of the currently-mounted SVID, or None if unreadable."""
     try:
-        from cryptography import x509 as _x509
+        cert_path = _svid_cert_path()
+        try:
+            from cryptography import x509 as _x509
+        except ImportError:
+            _, na = _cert_dates_via_stdlib(cert_path)
+            return na
 
-        data = _svid_cert_path().read_bytes()
+        data = cert_path.read_bytes()
         try:
             cert = _x509.load_pem_x509_certificate(data)
         except ValueError:

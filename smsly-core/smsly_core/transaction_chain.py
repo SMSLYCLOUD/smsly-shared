@@ -27,7 +27,7 @@ logger = logging.getLogger(__name__)
 
 _CHAIN_URL = os.getenv(
     "TRANSACTION_CHAIN_URL",
-    os.getenv("SECURITY_GATEWAY_URL", "http://smsly-security-gateway:3000") + "/chain",
+    os.getenv("SECURITY_GATEWAY_URL", "https://smsly-security-gateway:80") + "/chain",
 ).rstrip("/")
 
 _MESH_HEADERS = {
