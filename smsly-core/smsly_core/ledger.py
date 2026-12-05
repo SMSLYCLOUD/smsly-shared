@@ -26,6 +26,24 @@ class RequestLedger:
     def _key(self, request_id: str) -> str:
         return f"trace:{request_id}"
 
+    async def _hset_with_ttl(self, key: str, mapping: Dict[str, str], with_ttl: bool = True) -> None:
+        """Write mapping + optional TTL in a single Redis pipeline round-trip when supported."""
+        pipeline_fn = getattr(self.redis, "pipeline", None)
+        if callable(pipeline_fn):
+            try:
+                pipe = pipeline_fn(transaction=False)
+                if pipe is not None and hasattr(pipe, "hset") and hasattr(pipe, "execute"):
+                    pipe.hset(key, mapping=mapping)
+                    if with_ttl:
+                        pipe.expire(key, self.ttl)
+                    await pipe.execute()
+                    return
+            except Exception:
+                pass
+        await self.redis.hset(key, mapping=mapping)
+        if with_ttl:
+            await self.redis.expire(key, self.ttl)
+
     async def init_trace(self, request_id: str, meta: Optional[Dict[str, Any]] = None):
         """
         Initialize the trace at the Gateway (Golden Copy creation).
@@ -40,8 +58,7 @@ class RequestLedger:
                 payload[f"meta:{k}"] = str(v)
 
         try:
-            await self.redis.hset(key, mapping=payload)
-            await self.redis.expire(key, self.ttl)
+            await self._hset_with_ttl(key, payload, with_ttl=True)
         except Exception as e:
             logger.error(f"Failed to init trace {request_id}: {e}")
 
@@ -59,8 +76,7 @@ class RequestLedger:
             payload[k] = str(v)
 
         try:
-            await self.redis.hset(key, mapping=payload)
-            await self.redis.expire(key, self.ttl)
+            await self._hset_with_ttl(key, payload, with_ttl=True)
         except Exception as e:
             logger.error(f"Failed to mark stage {stage} for {request_id}: {e}")
 
@@ -70,11 +86,14 @@ class RequestLedger:
         """
         key = self._key(request_id)
         try:
-            await self.redis.hset(key, mapping={
-                "status": "COMPLETE",
-                TraceStage.AUDIT_FINAL.value: str(int(time.time()))
-            })
-            await self.redis.expire(key, self.ttl)
+            await self._hset_with_ttl(
+                key,
+                {
+                    "status": "COMPLETE",
+                    TraceStage.AUDIT_FINAL.value: str(int(time.time())),
+                },
+                with_ttl=True,
+            )
         except Exception as e:
             logger.error(f"Failed to complete trace {request_id}: {e}")
 

@@ -202,7 +202,7 @@ def _env_float(key, default):
 BATCH_SIZE = _env_int("AUDIT_BATCH_SIZE", 50)
 FLUSH_INTERVAL_S = _env_float("AUDIT_FLUSH_INTERVAL", 2.0)
 BATCH_TIMEOUT_S = _env_float("AUDIT_BATCH_TIMEOUT", 5.0)
-HTTP_TIMEOUT_S = _env_float("AUDIT_HTTP_TIMEOUT", 3.0)
+HTTP_TIMEOUT_S = _env_float("AUDIT_HTTP_TIMEOUT", _env_float("AUDIT_TIMEOUT", 8.0))
 CIRCUIT_FAILURE_THRESHOLD = _env_int("AUDIT_CIRCUIT_THRESHOLD", 5)
 CIRCUIT_RECOVERY_S = _env_float("AUDIT_CIRCUIT_RECOVERY", 30.0)
 
@@ -443,6 +443,9 @@ class AuditClient:
         self._buffer = FallbackBuffer()
         self._batch: List[AuditEvent] = []
         self._batch_lock = asyncio.Lock()
+        self._rebuild_lock = asyncio.Lock()
+        self._last_rebuild_at: float = 0.0
+        self._stale_http: Optional[httpx.AsyncClient] = None
         self._flush_task: Optional[asyncio.Task] = None
         self._running = False
         self._service_name = SERVICE_NAME
@@ -460,19 +463,33 @@ class AuditClient:
             except Exception:
                 _verify = True
         self._http = httpx.AsyncClient(
-            timeout=HTTP_TIMEOUT_S,
+            timeout=httpx.Timeout(HTTP_TIMEOUT_S, connect=min(HTTP_TIMEOUT_S, 3.0)),
+            limits=httpx.Limits(max_connections=32, max_keepalive_connections=16, keepalive_expiry=25.0),
             verify=_verify,
         )
         self._http_created = time.time()
+        self._last_rebuild_at = time.monotonic()
 
-    async def _rebuild_client(self) -> None:
-        """Close the current HTTP pool and rebuild with fresh SVID material."""
-        if self._http is not None:
-            try:
-                await self._http.aclose()
-            except Exception:
-                pass
-        self._open_client()
+    async def _rebuild_client(self, *, force: bool = False) -> None:
+        """Close the current HTTP pool and rebuild with fresh SVID material (coalesced)."""
+        async with self._rebuild_lock:
+            now = time.monotonic()
+            if (
+                not force
+                and self._http is not None
+                and not self._http.is_closed
+                and self._stale_http is not None
+                and self._http is not self._stale_http
+                and (now - self._last_rebuild_at) < 2.0
+            ):
+                return
+            if self._http is not None:
+                try:
+                    await self._http.aclose()
+                except Exception:
+                    pass
+            self._stale_http = None
+            self._open_client()
 
     async def _maybe_rotate_client(self) -> None:
         """Rebuild the pool immediately when SVID files rotate on disk or past half TTL."""
@@ -484,7 +501,7 @@ class AuditClient:
         if svid_changed or (time.time() - self._http_created > 1800):
             if svid_changed:
                 logger.info("audit_svid_rotated_reloading_client service=%s", self._service_name)
-            await self._rebuild_client()
+            await self._rebuild_client(force=svid_changed)
 
     # ---- Lifecycle ----
 
@@ -561,11 +578,15 @@ class AuditClient:
         )
 
         should_fail_closed = fail_closed if fail_closed is not None else FAIL_CLOSED_DEFAULT
-
+        events_to_send: Optional[List[AuditEvent]] = None
         async with self._batch_lock:
             self._batch.append(event)
             if len(self._batch) >= BATCH_SIZE:
-                return await self._send_batch(should_fail_closed)
+                events_to_send = self._batch[:]
+                self._batch.clear()
+
+        if events_to_send is not None:
+            return await self._send_events(events_to_send, should_fail_closed)
 
         return True
 
@@ -575,20 +596,26 @@ class AuditClient:
             return True
 
         should_fail_closed = fail_closed if fail_closed is not None else FAIL_CLOSED_DEFAULT
-
+        events_to_send: Optional[List[AuditEvent]] = None
         async with self._batch_lock:
             self._batch.append(event)
             if len(self._batch) >= BATCH_SIZE:
-                return await self._send_batch(should_fail_closed)
+                events_to_send = self._batch[:]
+                self._batch.clear()
+
+        if events_to_send is not None:
+            return await self._send_events(events_to_send, should_fail_closed)
 
         return True
 
     async def flush(self) -> bool:
-        """Force-flush the current batch."""
+        """Force-flush the current batch without holding batch lock over I/O."""
         async with self._batch_lock:
             if not self._batch:
                 return True
-            return await self._send_batch(fail_closed=False)
+            events_to_send = self._batch[:]
+            self._batch.clear()
+        return await self._send_events(events_to_send, fail_closed=False)
 
     # ---- Internal ----
 
@@ -605,12 +632,18 @@ class AuditClient:
                 logger.warning("audit_flush_loop_error error=%s", str(e))
 
     async def _send_batch(self, fail_closed: bool) -> bool:
-        """Send the current batch via HTTP to Gateway → Audit Service."""
-        if not self._batch:
-            return True
+        """Drain buffered batch events and dispatch over HTTP."""
+        async with self._batch_lock:
+            if not self._batch:
+                return True
+            events = self._batch[:]
+            self._batch.clear()
+        return await self._send_events(events, fail_closed)
 
-        events = self._batch[:]
-        self._batch.clear()
+    async def _send_events(self, events: List[AuditEvent], fail_closed: bool) -> bool:
+        """Send a drained batch via HTTP to Gateway -> Audit Service."""
+        if not events:
+            return True
 
         # Rotate the pool past half SVID TTL so the client cert never expires.
         await self._maybe_rotate_client()
@@ -641,9 +674,10 @@ class AuditClient:
         }
 
         for attempt in range(2):
+            active_http = self._http
             try:
-                assert self._http is not None
-                response = await self._http.post(
+                assert active_http is not None
+                response = await active_http.post(
                     AUDIT_URL,
                     content=body,
                     headers=headers,
@@ -658,15 +692,18 @@ class AuditClient:
                 break
 
             except httpx.RequestError as e:
+                err_desc = f"{type(e).__name__}: {e}" if str(e) else type(e).__name__
                 if attempt == 0 and _is_tls_cert_error(e):
                     logger.warning(
                         "audit_tls_error_rebuilding_client service=%s error=%s",
                         self._service_name,
-                        str(e),
+                        err_desc,
                     )
-                    await self._rebuild_client()
+                    if self._http is active_http or self._http is None:
+                        self._stale_http = active_http
+                        await self._rebuild_client()
                     continue
-                logger.warning("audit_batch_send_failed error=%s", str(e))
+                logger.warning("audit_batch_send_failed error=%s", err_desc)
                 self._circuit.record_failure()
                 break
 
@@ -738,7 +775,8 @@ class AuditClient:
                         break
                 except httpx.RequestError as e:
                     self._circuit.record_failure()
-                    logger.warning("audit_backlog_replay_failed error=%s", str(e))
+                    err_desc = f"{type(e).__name__}: {e}" if str(e) else type(e).__name__
+                    logger.warning("audit_backlog_replay_failed error=%s", err_desc)
                     self._requeue_front(pending)
                     break
                 except Exception:

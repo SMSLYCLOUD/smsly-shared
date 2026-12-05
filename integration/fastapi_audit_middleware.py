@@ -21,20 +21,38 @@ Then in route handlers:
 
 from __future__ import annotations
 
+import asyncio
 import logging
 import os
 import time
 import uuid
 from typing import Any, Dict, Optional
 
-from starlette.middleware.base import BaseHTTPMiddleware
-from starlette.requests import Request
-from starlette.responses import Response
-
 from .audit_client import get_audit_client
 from .events import Category, Outcome, Severity
 
 logger = logging.getLogger(__name__)
+_PENDING_AUDIT_TASKS: set[asyncio.Task] = set()
+
+
+def _schedule_audit(coro) -> None:
+    """Schedule fire-and-forget audit emit with strong ref and silent exception drain."""
+    if len(_PENDING_AUDIT_TASKS) >= 2048:
+        try:
+            coro.close()
+        except Exception:
+            pass
+        return
+    task = asyncio.create_task(coro)
+    _PENDING_AUDIT_TASKS.add(task)
+    task.add_done_callback(_PENDING_AUDIT_TASKS.discard)
+
+
+def _header_value(headers, target: bytes) -> Optional[str]:
+    for k, v in headers:
+        if k.lower() == target:
+            return v.decode("latin-1", errors="ignore")
+    return None
 
 # ============================================================================
 # Configuration
@@ -92,79 +110,97 @@ async def audit_log(
 # FastAPI Middleware
 # ============================================================================
 
-class FastAPIAuditMiddleware(BaseHTTPMiddleware):
+class FastAPIAuditMiddleware:
     """
-    Starlette/FastAPI middleware that emits audit events at ingress and egress.
-
-    Lifecycle wiring:
-      Phase 1 (Ingress):  emit api.request_start
-      Phase 6 (Response): emit api.request_complete
-
-    Audit failures NEVER block the request (fail-open + local fallback).
+    Pure ASGI middleware that emits non-blocking audit events at ingress and egress.
     """
 
-    async def dispatch(self, request: Request, call_next) -> Response:
-        # Skip system paths
-        path = request.url.path
+    def __init__(self, app):
+        self.app = app
+
+    async def __call__(self, scope, receive, send) -> None:
+        if scope.get("type") != "http":
+            await self.app(scope, receive, send)
+            return
+
+        path = scope.get("path") or ""
         if path in SKIP_PATHS or any(path.startswith(p) for p in SKIP_PREFIXES):
-            return await call_next(request)
+            await self.app(scope, receive, send)
+            return
 
-        request_id = request.headers.get("X-Request-ID") or str(uuid.uuid4())
-        actor_id = request.headers.get("X-Smsly-Account-Id")
-        ip_address = request.client.host if request.client else None
+        raw_headers = scope.get("headers") or ()
+        state = scope.get("state") if isinstance(scope.get("state"), dict) else {}
+        request_id = (
+            state.get("request_id")
+            or _header_value(raw_headers, b"x-request-id")
+            or str(uuid.uuid4())
+        )
+        actor_id = (
+            _header_value(raw_headers, b"x-smsly-account-id")
+            or _header_value(raw_headers, b"x-trulay-key-id")
+            or _header_value(raw_headers, b"x-smsly-key-id")
+        )
+        client_tuple = scope.get("client")
+        ip_address = state.get("client_ip") or (client_tuple[0] if client_tuple else None)
+        method = scope.get("method", "GET")
+        raw_qs = (scope.get("query_string") or b"").decode("latin-1", errors="ignore")
         start_time = time.perf_counter()
 
         client = get_audit_client()
-
-        # --- Phase 1: Ingress audit (non-blocking) ---
         try:
-            await client.log(
-                event_type="api.request_start",
-                resource_id=path,
-                actor_id=actor_id,
-                resource_type="api",
-                action=f"{request.method} {path}",
-                outcome=Outcome.PENDING,
-                request_id=request_id,
-                ip_address=ip_address,
-                payload={
-                    "method": request.method,
-                    "path": path,
-                    "query": str(request.query_params),
-                },
-                fail_closed=False,
+            _schedule_audit(
+                client.log(
+                    event_type="api.request_start",
+                    resource_id=path,
+                    actor_id=actor_id,
+                    resource_type="api",
+                    action=f"{method} {path}",
+                    outcome=Outcome.PENDING,
+                    request_id=request_id,
+                    ip_address=ip_address,
+                    payload={
+                        "method": method,
+                        "path": path,
+                        "query": raw_qs,
+                    },
+                    fail_closed=False,
+                )
             )
         except Exception as e:
             logger.debug("audit_ingress_emit_failed error=%s", str(e))
 
-        # --- Execute request (always proceeds) ---
         status_code = 500
+
+        async def send_wrapper(message):
+            nonlocal status_code
+            if message["type"] == "http.response.start":
+                status_code = int(message.get("status", 500))
+            await send(message)
+
         try:
-            response = await call_next(request)
-            status_code = response.status_code
-            return response
-        except Exception:
-            status_code = 500
-            raise
+            await self.app(scope, receive, send_wrapper)
         finally:
-            # --- Phase 6: Response audit (non-blocking) ---
             latency_ms = (time.perf_counter() - start_time) * 1000
+            final_state = scope.get("state") if isinstance(scope.get("state"), dict) else {}
+            final_actor = actor_id or (final_state.get("user") or {}).get("account_id")
             try:
-                await client.log(
-                    event_type="api.request_complete",
-                    resource_id=path,
-                    actor_id=actor_id,
-                    resource_type="api",
-                    action=f"{request.method} {path}",
-                    outcome=Outcome.SUCCESS if status_code < 400 else Outcome.FAILURE,
-                    severity=Severity.INFO if status_code < 400 else Severity.WARNING,
-                    request_id=request_id,
-                    ip_address=ip_address,
-                    payload={
-                        "status_code": status_code,
-                        "latency_ms": round(latency_ms, 2),
-                    },
-                    fail_closed=False,
+                _schedule_audit(
+                    client.log(
+                        event_type="api.request_complete",
+                        resource_id=path,
+                        actor_id=final_actor,
+                        resource_type="api",
+                        action=f"{method} {path}",
+                        outcome=Outcome.SUCCESS if status_code < 400 else Outcome.FAILURE,
+                        severity=Severity.INFO if status_code < 400 else Severity.WARNING,
+                        request_id=request_id,
+                        ip_address=ip_address,
+                        payload={
+                            "status_code": status_code,
+                            "latency_ms": round(latency_ms, 2),
+                        },
+                        fail_closed=False,
+                    )
                 )
             except Exception as e:
                 logger.debug("audit_egress_emit_failed error=%s", str(e))

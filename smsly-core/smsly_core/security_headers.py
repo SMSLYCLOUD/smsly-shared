@@ -5,6 +5,7 @@ Security Headers Middleware
 Adds security-related HTTP headers to all responses.
 """
 
+from starlette.datastructures import MutableHeaders
 from starlette.middleware.base import BaseHTTPMiddleware
 from starlette.requests import Request
 from starlette.responses import Response, JSONResponse
@@ -14,20 +15,11 @@ import structlog
 logger = structlog.get_logger(__name__)
 
 
-class SecurityHeadersMiddleware(BaseHTTPMiddleware):
+class SecurityHeadersMiddleware:
     """
-    Middleware that adds security headers to all responses.
-    
-    Headers added:
-    - X-Content-Type-Options: Prevents MIME type sniffing
-    - X-Frame-Options: Prevents clickjacking
-    - X-XSS-Protection: Legacy XSS protection
-    - Referrer-Policy: Controls referrer information
-    - Content-Security-Policy: Restricts resource loading
-    - Strict-Transport-Security: Forces HTTPS
-    - Permissions-Policy: Restricts browser features
+    Pure ASGI middleware that adds security headers to all responses.
     """
-    
+
     def __init__(
         self,
         app,
@@ -38,14 +30,14 @@ class SecurityHeadersMiddleware(BaseHTTPMiddleware):
         referrer_policy: str = "strict-origin-when-cross-origin",
         csp_policy: str = None,
     ):
-        super().__init__(app)
+        self.app = app
         self.enable_hsts = enable_hsts
         self.hsts_max_age = hsts_max_age
         self.frame_options = frame_options
         self.content_type_options = content_type_options
         self.referrer_policy = referrer_policy
         self.csp_policy = csp_policy or self._default_csp()
-    
+
     def _default_csp(self) -> str:
         """Default Content-Security-Policy for API services."""
         return "; ".join([
@@ -58,39 +50,33 @@ class SecurityHeadersMiddleware(BaseHTTPMiddleware):
             "form-action 'self'",
             "base-uri 'self'",
         ])
-    
-    async def dispatch(
-        self,
-        request: Request,
-        call_next: Callable[[Request], Awaitable[Response]],
-    ) -> Response:
-        response = await call_next(request)
-        
-        # Add security headers
-        if self.content_type_options:
-            response.headers["X-Content-Type-Options"] = "nosniff"
-        
-        response.headers["X-Frame-Options"] = self.frame_options
-        response.headers["X-XSS-Protection"] = "1; mode=block"
-        response.headers["Referrer-Policy"] = self.referrer_policy
-        
-        # Only add CSP for HTML responses (not APIs)
-        if "text/html" in response.headers.get("content-type", ""):
-            response.headers["Content-Security-Policy"] = self.csp_policy
-        
-        # HSTS - only for HTTPS
-        if self.enable_hsts:
-            response.headers["Strict-Transport-Security"] = (
-                f"max-age={self.hsts_max_age}; includeSubDomains"
-            )
-        
-        # Permissions Policy (formerly Feature-Policy)
-        response.headers["Permissions-Policy"] = (
-            "accelerometer=(), camera=(), geolocation=(), gyroscope=(), "
-            "magnetometer=(), microphone=(), payment=(), usb=()"
-        )
-        
-        return response
+
+    async def __call__(self, scope, receive, send):
+        if scope.get("type") != "http":
+            await self.app(scope, receive, send)
+            return
+
+        async def send_wrapper(message):
+            if message["type"] == "http.response.start":
+                headers = MutableHeaders(scope=message)
+                if self.content_type_options:
+                    headers["X-Content-Type-Options"] = "nosniff"
+                headers["X-Frame-Options"] = self.frame_options
+                headers["X-XSS-Protection"] = "1; mode=block"
+                headers["Referrer-Policy"] = self.referrer_policy
+                if "text/html" in headers.get("content-type", ""):
+                    headers["Content-Security-Policy"] = self.csp_policy
+                if self.enable_hsts:
+                    headers["Strict-Transport-Security"] = (
+                        f"max-age={self.hsts_max_age}; includeSubDomains"
+                    )
+                headers["Permissions-Policy"] = (
+                    "accelerometer=(), camera=(), geolocation=(), gyroscope=(), "
+                    "magnetometer=(), microphone=(), payment=(), usb=()"
+                )
+            await send(message)
+
+        await self.app(scope, receive, send_wrapper)
 
 
 class SanitizedErrorMiddleware(BaseHTTPMiddleware):

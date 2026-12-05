@@ -61,6 +61,8 @@ REFRESH_THRESHOLD_SECONDS = 15 * 60
 # hot-path call would be wasteful.
 _CHECK_CACHE_TTL_SECONDS = 60.0
 _check_cache: dict = {"at": 0.0, "expiring": False, "tag": ""}
+_not_after_cache: dict = {"key": None, "na": None}
+_resolve_cache: dict = {"at": 0.0, "env": None, "files": None}
 
 SVID_DIR = Path(os.getenv("SPIFFE_SVID_DIR", "/opt/spire/svids"))
 WORKLOAD_API_SOCKET = os.getenv("SPIFFE_ENDPOINT_SOCKET", "/opt/spire/run/agent.sock")
@@ -371,13 +373,19 @@ def _svid_cert_path() -> Path:
 
 
 def get_svid_not_after() -> Optional[datetime]:
-    """Expiry of the currently-mounted SVID, or None if unreadable."""
+    """Expiry of the currently-mounted SVID, cached by (path, mtime_ns, size)."""
     try:
         cert_path = _svid_cert_path()
+        st = cert_path.stat()
+        cache_key = (str(cert_path), st.st_mtime_ns, st.st_size)
+        if _not_after_cache.get("key") == cache_key:
+            return _not_after_cache.get("na")
+
         try:
             from cryptography import x509 as _x509
         except ImportError:
             _, na = _cert_dates_via_stdlib(cert_path)
+            _not_after_cache.update(key=cache_key, na=na)
             return na
 
         data = cert_path.read_bytes()
@@ -390,6 +398,7 @@ def get_svid_not_after() -> Optional[datetime]:
             na = cert.not_valid_after
         if na.tzinfo is None:
             na = na.replace(tzinfo=timezone.utc)
+        _not_after_cache.update(key=cache_key, na=na)
         return na
     except Exception:
         return None
