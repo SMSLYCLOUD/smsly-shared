@@ -468,7 +468,8 @@ class DirectAccessProtectionMiddleware(BaseHTTPMiddleware):
         # where no peer cert exists — without this, legitimate mesh hops
         # are warned then blacklisted (2026-09-28: platform blacklisted
         # itself calling rate-limit/policy through the mesh).
-        if self._verify_attested_mesh(request, client_ip):
+        from smsly_core.spiffe_auth import verify_envoy_loopback_xfcc
+        if self._verify_attested_mesh(request, client_ip) or verify_envoy_loopback_xfcc(request):
             return await call_next(request)
         
         # =========================================================================

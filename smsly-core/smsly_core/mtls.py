@@ -260,16 +260,50 @@ def direct_mtls_url(service_slug: str) -> str:
 # Mesh verify routing
 # ---------------------------------------------------------------------------
 
-def create_mesh_client_context() -> ssl.SSLContext:
-    """Outbound context for :80 Traefik-mesh calls.
+def _resolve_spiffe_bundle_file() -> Optional[Path]:
+    """Locate a SPIFFE CA bundle for verify-only internal mesh TLS clients."""
+    candidates: list[Path] = []
+    env_bundle = os.getenv("SPIFFE_BUNDLE_PATH", "").strip()
+    if env_bundle:
+        candidates.append(Path(env_bundle))
+    env_dir_raw = os.getenv("SPIFFE_SVID_DIR", "").strip()
+    dirs: list[Path] = []
+    for d in (
+        Path(env_dir_raw) if env_dir_raw else SVID_DIR,
+        SVID_DIR,
+        Path("/opt/spire/svids"),
+    ):
+        if d not in dirs:
+            dirs.append(d)
+    for d in dirs:
+        candidates.append(d / "bundle.pem")
+        candidates.append(d / "bundle.0.pem")
+    for p in candidates:
+        try:
+            if p.is_file():
+                return p
+        except OSError:
+            continue
+    return None
 
-    The edge presents a public-chain (ACME) cert for an internal mesh name,
-    so the chain verifies against system roots but the hostname can never
-    match — check_hostname stays off. Edge identity is the Traefik Host
-    rule; caller identity is enforced app-side (DualAuthValidator /
-    gateway headers), never by this handshake.
+
+def create_mesh_client_context(ca_bundle: Optional[str] = None) -> ssl.SSLContext:
+    """Outbound context for :80 Envoy/Traefik mesh calls.
+
+    When a SPIFFE CA bundle (or explicit `ca_bundle`) is present, trust it
+    for Envoy/internal mesh TLS verification; otherwise fall back to system
+    roots (ACME). Hostname checks stay disabled because internal service
+    DNS names use SPIFFE URI SANs or edge vhosts.
     """
-    ctx = ssl.create_default_context()
+    bundle = ca_bundle
+    if not bundle:
+        found = _resolve_spiffe_bundle_file()
+        if found is not None:
+            bundle = str(found)
+    if bundle:
+        ctx = ssl.create_default_context(cafile=bundle)
+    else:
+        ctx = ssl.create_default_context()
     ctx.check_hostname = False
     return ctx
 

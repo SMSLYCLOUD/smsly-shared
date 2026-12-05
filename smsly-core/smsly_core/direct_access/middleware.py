@@ -231,7 +231,8 @@ class DirectAccessProtectionMiddleware(BaseHTTPMiddleware):
         # Mesh attestation: the gateway authenticated the caller and
         # attested it over the private mesh (see _verify_attested_mesh).
         # Opt-in via TRUST_ATTESTED_MESH + CIDR pin; fail closed otherwise.
-        if self._verify_attested_mesh(request, client_ip):
+        from smsly_core.spiffe_auth import verify_envoy_loopback_xfcc
+        if self._verify_attested_mesh(request, client_ip) or verify_envoy_loopback_xfcc(request):
             return await call_next(request)
 
         # DIRECT ACCESS DETECTED

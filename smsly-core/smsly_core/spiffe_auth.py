@@ -33,6 +33,7 @@ Usage:
 from __future__ import annotations
 
 import enum
+import ipaddress
 import logging
 import os
 from dataclasses import dataclass
@@ -339,6 +340,161 @@ def _is_valid_spiffe_id(spiffe_id: str, trust_domain: Optional[str] = None) -> b
     if workload_path == "service":
         return False
     return True
+
+
+def is_loopback_peer(peer_host: Optional[str]) -> bool:
+    """Return True if peer_host parses cleanly as a loopback IP (127.0.0.0/8 or ::1)."""
+    if not peer_host:
+        return False
+    try:
+        return ipaddress.ip_address(peer_host.strip()).is_loopback
+    except ValueError:
+        return False
+
+
+def _split_xfcc_outside_quotes(raw: str, delimiter: str) -> list[str]:
+    """Split an XFCC header outside double-quoted segments, returning [] on unclosed quotes."""
+    parts: list[str] = []
+    cur: list[str] = []
+    in_quotes = False
+    escaped = False
+    for ch in raw:
+        if escaped:
+            cur.append(ch)
+            escaped = False
+            continue
+        if ch == "\\" and in_quotes:
+            cur.append(ch)
+            escaped = True
+            continue
+        if ch == '"':
+            in_quotes = not in_quotes
+            cur.append(ch)
+            continue
+        if ch == delimiter and not in_quotes:
+            parts.append("".join(cur))
+            cur = []
+            continue
+        cur.append(ch)
+    if in_quotes:
+        return []
+    parts.append("".join(cur))
+    return parts
+
+
+def _spiffe_uri_matches_allowed(
+    uri: str,
+    allowed_callers: Optional[Set[str]],
+    trust_domain: Optional[str] = None,
+) -> bool:
+    """Validate SPIFFE URI trust domain and match against explicit allowed_callers when given."""
+    valid = _is_valid_spiffe_id(uri) or bool(
+        trust_domain and _is_valid_spiffe_id(uri, trust_domain=trust_domain)
+    )
+    if not valid:
+        return False
+    if allowed_callers is None:
+        return True
+    if not allowed_callers:
+        return False
+    if uri in allowed_callers or "*" in allowed_callers:
+        return True
+    for entry in allowed_callers:
+        if entry.endswith("/*") and uri.startswith(entry[:-1]):
+            return True
+        if entry.endswith("/") and uri.startswith(entry):
+            return True
+
+    env_td = os.getenv("SPIFFE_TRUST_DOMAIN", "").strip()
+    trusted_domains = {SPIFFE_TRUST_DOMAIN, *_LEGACY_SPIFFE_TRUST_DOMAINS}
+    if env_td:
+        trusted_domains.add(env_td)
+    if trust_domain:
+        trusted_domains.add(trust_domain.strip())
+
+    uri_domain, _, uri_path = uri[len("spiffe://"):].partition("/")
+    if uri_domain not in trusted_domains:
+        return False
+    for entry in allowed_callers:
+        if not entry.startswith("spiffe://"):
+            continue
+        entry_domain, _, entry_path = entry[len("spiffe://"):].partition("/")
+        if entry_domain in trusted_domains and entry_path and entry_path == uri_path:
+            return True
+    return False
+
+
+def extract_verified_xfcc_spiffe_id(
+    xfcc_header: str,
+    allowed_callers: Optional[Set[str]] = None,
+    trust_domain: Optional[str] = None,
+) -> Optional[str]:
+    """Validate a single-hop SANITIZE_SET Envoy XFCC header and return its SPIFFE URI."""
+    if not xfcc_header:
+        return None
+    elements = _split_xfcc_outside_quotes(xfcc_header.strip(), ",")
+    if len(elements) != 1:
+        return None
+    fields = _split_xfcc_outside_quotes(elements[0], ";")
+    if not fields:
+        return None
+    spiffe_uris: list[str] = []
+    for field in fields:
+        item = field.strip()
+        if "=" not in item:
+            continue
+        key, _, val = item.partition("=")
+        if key.strip().lower() != "uri":
+            continue
+        val = val.strip()
+        if len(val) >= 2 and val.startswith('"') and val.endswith('"'):
+            val = val[1:-1].replace('\\"', '"').replace("\\\\", "\\")
+        if val.startswith("spiffe://"):
+            spiffe_uris.append(val)
+    if not spiffe_uris:
+        return None
+    if not all(_spiffe_uri_matches_allowed(u, allowed_callers, trust_domain=trust_domain) for u in spiffe_uris):
+        return None
+    return spiffe_uris[0]
+
+
+def verify_envoy_loopback_xfcc(
+    request_or_scope,
+    allowed_callers: Optional[Set[str]] = None,
+    trust_domain: Optional[str] = None,
+) -> Optional[str]:
+    """Accept Envoy SANITIZE_SET X-Forwarded-Client-Cert only over actual loopback TCP socket."""
+    raw_envoy = os.getenv("TRUST_ENVOY_XFCC", "").strip().lower()
+    if raw_envoy in ("0", "false", "no"):
+        return None
+    raw_mesh = os.getenv("TRUST_ATTESTED_MESH", "").strip().lower()
+    if raw_mesh in ("0", "false", "no") and raw_envoy not in ("1", "true", "yes"):
+        return None
+
+    scope = getattr(request_or_scope, "scope", request_or_scope) or {}
+    client = getattr(request_or_scope, "client", None)
+    peer_host = client.host if client is not None else None
+    if not peer_host:
+        raw_client = scope.get("client")
+        if isinstance(raw_client, (tuple, list)) and raw_client:
+            peer_host = str(raw_client[0] or "")
+    if not is_loopback_peer(peer_host):
+        return None
+
+    headers = getattr(request_or_scope, "headers", None)
+    xfcc = ""
+    if headers is not None and hasattr(headers, "get"):
+        xfcc = headers.get("x-forwarded-client-cert", "") or ""
+    else:
+        for k, v in scope.get("headers") or ():
+            if k.lower() == b"x-forwarded-client-cert":
+                xfcc = v.decode("latin-1")
+                break
+    return extract_verified_xfcc_spiffe_id(
+        xfcc,
+        allowed_callers=allowed_callers,
+        trust_domain=trust_domain,
+    )
 
 
 # ---------------------------------------------------------------------------

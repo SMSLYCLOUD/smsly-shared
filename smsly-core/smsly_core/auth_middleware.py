@@ -101,7 +101,7 @@ class AuthMiddleware(BaseHTTPMiddleware):
         # STRICT MODE: identity comes ONLY from the mTLS peer certificate.
         # X-SPIFFE-ID headers are attacker-forgeable plaintext and are ignored.
         # Peer cert via shared helper (MtlsHTTPProtocol scope extensions first).
-        from smsly_core.spiffe_auth import extract_peer_cert_der
+        from smsly_core.spiffe_auth import extract_peer_cert_der, verify_envoy_loopback_xfcc
         peer_cert_der = extract_peer_cert_der(request)
 
         result = self._spiffe_validator.validate(
@@ -114,6 +114,17 @@ class AuthMiddleware(BaseHTTPMiddleware):
             request.state.authenticated = True
             request.state.auth_source = result.method
             request.state.spiffe_id = result.spiffe_id
+            return await call_next(request)
+
+        xfcc_spiffe_id = verify_envoy_loopback_xfcc(
+            request,
+            allowed_callers=getattr(self._spiffe_validator, "allowed_callers", None),
+            trust_domain=getattr(self._spiffe_validator, "trust_domain", None),
+        )
+        if xfcc_spiffe_id:
+            request.state.authenticated = True
+            request.state.auth_source = "attested-mesh"
+            request.state.spiffe_id = xfcc_spiffe_id
             return await call_next(request)
 
         # Mesh attestation fallback (explicit opt-in ONLY): the gateway
