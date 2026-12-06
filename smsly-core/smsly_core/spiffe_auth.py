@@ -552,6 +552,7 @@ class DualAuthValidator:
         spiffe_id: Optional[str] = None,
         method: str = "",
         path: str = "",
+        warn_on_missing: bool = True,
     ) -> AuthResult:
         """
         Validate a request using mTLS.
@@ -592,12 +593,13 @@ class DualAuthValidator:
             )
 
         if not extracted_spiffe_id:
-            logger.warning(
-                "no_spiffe_id",
-                service=self.service_name,
-                path=path,
-                has_cert=peer_cert_der is not None,
-            )
+            if warn_on_missing:
+                logger.warning(
+                    "no_spiffe_id",
+                    service=self.service_name,
+                    path=path,
+                    has_cert=peer_cert_der is not None,
+                )
             return AuthResult(
                 authenticated=False,
                 method="none",

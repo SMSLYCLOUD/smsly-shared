@@ -211,3 +211,87 @@ def test_auth_middleware_and_direct_access_accept_envoy_loopback_xfcc(monkeypatc
         }
 
     asyncio.run(_exercise())
+
+
+def test_envoy_xfcc_suppresses_no_spiffe_id_warning_and_negative_blacklist_caches(monkeypatch):
+    from starlette.middleware.base import BaseHTTPMiddleware
+    from smsly_core import spiffe_auth
+
+    assert not issubclass(AuthMiddleware, BaseHTTPMiddleware)
+    assert not issubclass(DirectAccessProtectionMiddleware, BaseHTTPMiddleware)
+
+    warnings: list[str] = []
+    orig_warn = spiffe_auth.logger.warning
+    monkeypatch.setattr(
+        spiffe_auth.logger,
+        "warning",
+        lambda event, *args, **kwargs: (warnings.append(str(event)), orig_warn(event, *args, **kwargs)),
+    )
+
+    monkeypatch.setenv("ENVIRONMENT", "production")
+    monkeypatch.setenv("SPIFFE_MTLS_STRICT_MODE", "true")
+    monkeypatch.setenv("DIRECT_ACCESS_WHITELIST_LOOPBACK", "false")
+    monkeypatch.setenv("TRUST_ATTESTED_MESH", "false")
+    monkeypatch.setenv("TRUST_ENVOY_XFCC", "true")
+    monkeypatch.setenv("GATEWAY_IPS", "10.0.0.99")
+
+    async def _handler(request: Request):
+        return JSONResponse({"ok": True})
+
+    inner = Starlette(routes=[Route("/v1/audit/events", _handler, methods=["POST"])])
+    inner.add_middleware(AuthMiddleware, service_name="smsly-audit-log-service")
+    app = DirectAccessProtectionMiddleware(inner, max_warnings=0)
+
+    class _FakeRedis:
+        def __init__(self):
+            self.exists_calls = 0
+            self.blocked = set()
+
+        def ping(self):
+            return True
+
+        def exists(self, key):
+            self.exists_calls += 1
+            return 1 if key in self.blocked else 0
+
+        def setex(self, key, ttl, val):
+            self.blocked.add(key)
+
+    fake_redis = _FakeRedis()
+    app._redis = fake_redis
+
+    async def _run():
+        cur = app
+        while hasattr(cur, "app"):
+            if isinstance(cur, AuthMiddleware) and cur._spiffe_validator is not None:
+                cur._spiffe_validator.allowed_callers = {"*"}
+            cur = cur.app
+
+        statuses = []
+
+        async def _recv():
+            return {"type": "http.request", "body": b"{}", "more_body": False}
+
+        async def _send(msg):
+            if msg["type"] == "http.response.start":
+                statuses.append(msg["status"])
+
+        await app(
+            _make_scope(
+                client=("127.0.0.1", 51002),
+                headers={"x-forwarded-client-cert": "URI=spiffe://trulay.co/service/smsly-analytics-dashboard"},
+            ),
+            _recv,
+            _send,
+        )
+        assert statuses == [200]
+        assert "no_spiffe_id" not in warnings
+
+        assert await app._is_blacklisted_async("198.51.100.44") is False
+        assert await app._is_blacklisted_async("198.51.100.44") is False
+        assert fake_redis.exists_calls == 1
+
+        app._add_to_blacklist("198.51.100.44")
+        assert await app._is_blacklisted_async("198.51.100.44") is True
+
+    asyncio.run(_run())

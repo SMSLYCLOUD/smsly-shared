@@ -19,12 +19,16 @@ a single IP is a /32 (IPv6 /128).
 Uses Redis for distributed tracking across all microservices.
 """
 
+import asyncio
 import ipaddress
 import os
+import time
+from collections import OrderedDict
 from typing import Set
-from starlette.middleware.base import BaseHTTPMiddleware
+from starlette.datastructures import Headers
 from starlette.requests import Request
-from starlette.responses import JSONResponse
+from starlette.responses import JSONResponse, Response
+from starlette.types import ASGIApp, Receive, Scope, Send
 from datetime import datetime, timezone
 import structlog
 import hashlib
@@ -159,21 +163,31 @@ def is_gateway_ip(ip: str) -> bool:
     return False
 
 
-class DirectAccessProtectionMiddleware(BaseHTTPMiddleware):
+class _ASGIPassthroughResponse(Response):
+    """Sentinel returned to monkeypatched dispatch() once self.app has already run."""
+
+
+_NEG_CACHE_TTL_S = 2.0
+_NEG_CACHE_MAX = 4096
+
+
+class DirectAccessProtectionMiddleware:
     """
-    Middleware that protects microservices from direct access.
-    
+    Pure ASGI middleware protecting microservices from direct access.
+
     Any IP attempting to access the service without going through the
     Security Gateway will be:
     1. Warned (1st-2nd attempt) with guidance on the proper URL
     2. Blocked and blacklisted (3rd+ attempt)
-    
-    Uses Redis for distributed tracking across multiple service instances.
+
+    Uses Redis for distributed tracking across multiple service instances,
+    with a short in-process negative blacklist cache and non-blocking
+    worker-thread dispatch for sync Redis calls.
     """
-    
+
     def __init__(
         self,
-        app,
+        app: ASGIApp,
         service_name: str = None,
         gateway_url: str = None,
         max_warnings: int = None,
@@ -181,13 +195,14 @@ class DirectAccessProtectionMiddleware(BaseHTTPMiddleware):
         redis_url: str = None,
         excluded_paths: Set[str] = None,
     ):
-        super().__init__(app)
+        self.app = app
         self.service_name = service_name or SERVICE_NAME
         self.gateway_url = gateway_url or GATEWAY_URL
         self.max_warnings = max_warnings if max_warnings is not None else MAX_WARNINGS
         self.blacklist_hours = blacklist_hours if blacklist_hours is not None else BLACKLIST_DURATION_HOURS
         self.excluded_paths = excluded_paths or {"/health", "/ready", "/metrics"}
-        
+        self._neg_blacklist_cache: OrderedDict[str, float] = OrderedDict()
+
         # Initialize Redis for distributed tracking
         self._redis = None
         self._init_redis(redis_url or os.getenv("REDIS_URL", "redis://localhost:6379/0"))
@@ -226,19 +241,70 @@ class DirectAccessProtectionMiddleware(BaseHTTPMiddleware):
         """Generate Redis key for blacklist."""
         return f"direct_access:blacklist:{ip}"
     
+    def _neg_cache_get(self, ip: str) -> bool:
+        cache = getattr(self, "_neg_blacklist_cache", None)
+        if not cache:
+            return False
+        exp = cache.get(ip)
+        if exp is None:
+            return False
+        if time.monotonic() < exp:
+            cache.move_to_end(ip)
+            return True
+        cache.pop(ip, None)
+        return False
+
+    def _neg_cache_set(self, ip: str) -> None:
+        cache = getattr(self, "_neg_blacklist_cache", None)
+        if cache is None:
+            cache = OrderedDict()
+            self._neg_blacklist_cache = cache
+        cache[ip] = time.monotonic() + _NEG_CACHE_TTL_S
+        cache.move_to_end(ip)
+        if len(cache) > _NEG_CACHE_MAX:
+            cache.popitem(last=False)
+
+    def _neg_cache_evict(self, ip: str) -> None:
+        cache = getattr(self, "_neg_blacklist_cache", None)
+        if cache:
+            cache.pop(ip, None)
+
+    def _is_blacklisted_redis_uncached(self, ip: str) -> bool:
+        return bool(self._redis.exists(self._get_blacklist_key(ip)) > 0)
+
     def _is_blacklisted(self, ip: str) -> bool:
         """Check if IP is blacklisted."""
+        if self._neg_cache_get(ip):
+            return False
         if self._redis:
             try:
-                return self._redis.exists(self._get_blacklist_key(ip)) > 0
+                is_blocked = self._is_blacklisted_redis_uncached(ip)
+                if not is_blocked:
+                    self._neg_cache_set(ip)
+                return is_blocked
             except Exception:
                 pass
         
         # Fallback to memory
         return ip in getattr(self, '_memory_blacklist', set())
+
+    async def _is_blacklisted_async(self, ip: str) -> bool:
+        """Non-blocking blacklist check with 2s negative cache."""
+        if self._neg_cache_get(ip):
+            return False
+        if self._redis:
+            try:
+                is_blocked = await asyncio.to_thread(self._is_blacklisted_redis_uncached, ip)
+                if not is_blocked:
+                    self._neg_cache_set(ip)
+                return is_blocked
+            except Exception:
+                pass
+        return ip in getattr(self, '_memory_blacklist', set())
     
     def _add_to_blacklist(self, ip: str):
         """Add IP to blacklist."""
+        self._neg_cache_evict(ip)
         ttl_seconds = self.blacklist_hours * 3600
         
         if self._redis:
@@ -291,95 +357,72 @@ class DirectAccessProtectionMiddleware(BaseHTTPMiddleware):
         self._memory_attempts[ip] = self._memory_attempts.get(ip, 0) + 1
         return self._memory_attempts[ip]
     
-    async def _verify_gateway_signature(self, request: Request) -> bool:
-        """Verify the gateway signature."""
-        timestamp = request.headers.get("X-Gateway-Timestamp")
-        signature = request.headers.get("X-Gateway-Signature")
+    def _verify_gateway_signature_parts(
+        self, headers: Headers, path: str, body: bytes
+    ) -> bool:
+        """Verify HMAC gateway signature against already-read headers/path/body."""
+        timestamp = headers.get("X-Gateway-Timestamp")
+        signature = headers.get("X-Gateway-Signature")
 
         if not timestamp or not signature:
             return False
 
-        # 1. Verify timestamp freshness (5 minutes)
         try:
-            # Handle ISO format with Z or offset
             ts_str = timestamp
-            if ts_str.endswith('Z'):
-                ts_str = ts_str[:-1] + '+00:00'
+            if ts_str.endswith("Z"):
+                ts_str = ts_str[:-1] + "+00:00"
             ts = datetime.fromisoformat(ts_str)
             now = datetime.now(timezone.utc)
-            # Allow 5 mins clock skew
             if abs((now - ts).total_seconds()) > 300:
                 logger.warning("expired_gateway_signature", timestamp=timestamp)
                 return False
         except Exception:
-             return False
+            return False
 
-        # 2. Reconstruct signature
-        # Try specific secrets
         secret = os.getenv("GATEWAY_SECRET") or os.getenv("INTERNAL_API_SECRET")
         if not secret:
-            # If no secret configured, we can't verify, so we must assume invalid
             logger.error("missing_secret_for_signature_verification")
             return False
 
-        # We attempt to verify. Note: The proxy might sign the full path or relative.
-        # We try strict match first.
-        # Also need body hash.
-        body_hash = None
-        try:
-            # Only read body if we can do so safely without consuming the stream
-            # Starlette's BaseHTTPMiddleware consumes the stream if we await request.body()
-            # UNLESS we are in a context where it's already cached or we use the set_body workaround.
-
-            # To be safe and compatible with BaseHTTPMiddleware:
-            # We read the body, but then we MUST restore it for the downstream app.
-
-            body = await request.body()
-            if body:
-                body_hash = hashlib.sha256(body).hexdigest()
-
-            # RESTORE BODY FOR DOWNSTREAM APP
-            # This is the critical fix for BaseHTTPMiddleware consumption issue
-            async def receive_body():
-                return {"type": "http.request", "body": body, "more_body": False}
-            request._receive = receive_body
-
-        except Exception as e:
-            logger.warning("failed_to_read_body_for_signature", error=str(e))
-            return False
-
-        # Reconstruct message: timestamp:path[:body_hash]
-        path = request.url.path
-
-        # Check signature
         msg = f"{timestamp}:{path}"
-        if body_hash:
-            msg += f":{body_hash}"
+        if body:
+            msg += f":{hashlib.sha256(body).hexdigest()}"
 
         expected = hmac.new(
             secret.encode(),
             msg.encode(),
-            hashlib.sha256
+            hashlib.sha256,
         ).hexdigest()
 
-        if hmac.compare_digest(expected, signature):
-            return True
+        return hmac.compare_digest(expected, signature)
 
-        # Fallback: Check if path was signed with prefix (common in proxy scenarios)
-        # e.g. /v1/audit/events signed vs /events received
-        # But for security, strict match is better.
-        # If verification fails, we log and return False.
-        return False
+    async def _verify_gateway_signature(self, request: Request) -> bool:
+        """Verify the gateway signature (compat helper for direct dispatch callers)."""
+        try:
+            body = await request.body()
 
-    def _verify_attested_mesh(self, request: Request, client_ip: str) -> bool:
+            async def receive_body():
+                return {"type": "http.request", "body": body, "more_body": False}
+
+            request._receive = receive_body
+        except Exception as e:
+            logger.warning("failed_to_read_body_for_signature", error=str(e))
+            return False
+        return self._verify_gateway_signature_parts(
+            request.headers, request.url.path, body
+        )
+
+    def _verify_attested_mesh_headers(
+        self, headers: Headers, client_ip: str, path: str
+    ) -> bool:
         """Accept gateway-attested mesh traffic (explicit opt-in only)."""
         if os.getenv("TRUST_ATTESTED_MESH", "false").strip().lower() not in (
             "1", "true", "yes",
         ):
             return False
         raw = (
-            request.headers.get("x-trulay-validated")
-            or request.headers.get("x-smsly-validated", "")
+            headers.get("x-trulay-validated")
+            or headers.get("x-smsly-validated", "")
             or ""
         )
         if not any(p.strip().lower() == "true" for p in raw.split(",")):
@@ -409,8 +452,181 @@ class DirectAccessProtectionMiddleware(BaseHTTPMiddleware):
         if not pinned:
             logger.debug("attested_mesh_unpinned", ip=client_ip)
             return False
-        logger.debug("attested_mesh_passed", ip=client_ip, path=request.url.path)
+        logger.debug("attested_mesh_passed", ip=client_ip, path=path)
         return True
+
+    def _verify_attested_mesh(self, request: Request, client_ip: str) -> bool:
+        """Accept gateway-attested mesh traffic (explicit opt-in only)."""
+        return self._verify_attested_mesh_headers(
+            request.headers, client_ip, request.url.path
+        )
+
+    async def _increment_attempts_async(self, ip: str) -> int:
+        if self._redis:
+            return await asyncio.to_thread(self._increment_attempts, ip)
+        return self._increment_attempts(ip)
+
+    async def _add_to_blacklist_async(self, ip: str) -> None:
+        if self._redis:
+            await asyncio.to_thread(self._add_to_blacklist, ip)
+        else:
+            self._add_to_blacklist(ip)
+
+    async def __call__(self, scope: Scope, receive: Receive, send: Send) -> None:
+        if scope.get("type") != "http":
+            await self.app(scope, receive, send)
+            return
+
+        if type(self).dispatch is not _ORIG_DAP_DISPATCH:
+            request = Request(scope, receive)
+
+            async def _call_next(req: Request):
+                await self.app(req.scope, req.receive, send)
+                return _ASGIPassthroughResponse(status_code=200)
+
+            resp = await self.dispatch(request, _call_next)
+            if not isinstance(resp, _ASGIPassthroughResponse) and resp is not None:
+                await resp(scope, receive, send)
+            return
+
+        path = scope.get("path") or "/"
+        _env = os.getenv("ENVIRONMENT", "").strip().lower()
+        _is_test_bypass = _env not in ("production", "staging", "prod") and (
+            os.getenv("TESTING") == "true"
+            or _env in ("test", "testing")
+        )
+        if path in self.excluded_paths or _is_test_bypass:
+            await self.app(scope, receive, send)
+            return
+
+        if _has_tls_peer_cert(scope):
+            await self.app(scope, receive, send)
+            return
+
+        client = scope.get("client")
+        client_ip = client[0] if isinstance(client, (tuple, list)) and client else "unknown"
+
+        if is_whitelisted_ip(client_ip) or is_gateway_ip(client_ip):
+            await self.app(scope, receive, send)
+            return
+
+        headers = Headers(scope=scope)
+        if headers.get("x-gateway-signature"):
+            chunks: list[bytes] = []
+            while True:
+                msg = await receive()
+                if msg.get("type") == "http.request":
+                    part = msg.get("body", b"")
+                    if part:
+                        chunks.append(part)
+                    if not msg.get("more_body", False):
+                        break
+                elif msg.get("type") == "http.disconnect":
+                    break
+            body = b"".join(chunks)
+
+            async def _replay_receive():
+                return {"type": "http.request", "body": body, "more_body": False}
+
+            receive = _replay_receive
+            if self._verify_gateway_signature_parts(headers, path, body):
+                await self.app(scope, receive, send)
+                return
+            logger.warning(
+                "invalid_gateway_signature_detected",
+                ip=client_ip,
+                path=path,
+            )
+
+        from smsly_core.spiffe_auth import verify_envoy_loopback_xfcc
+        if self._verify_attested_mesh_headers(headers, client_ip, path) or verify_envoy_loopback_xfcc(scope):
+            await self.app(scope, receive, send)
+            return
+
+        method = scope.get("method", "GET")
+        resp = await self._enforce_direct_access_response(client_ip, path, method)
+        await resp(scope, receive, send)
+
+    async def _enforce_direct_access_response(
+        self, client_ip: str, path: str, method: str
+    ) -> JSONResponse:
+        if await self._is_blacklisted_async(client_ip):
+            logger.warning(
+                "blocked_blacklisted_ip",
+                ip=client_ip,
+                path=path,
+                service=self.service_name,
+            )
+            return JSONResponse(
+                status_code=403,
+                content={
+                    "error": "access_denied",
+                    "message": "Your IP has been blocked due to repeated unauthorized access attempts.",
+                    "code": "IP_BLACKLISTED",
+                    "support": "Contact support@trulay.co if you believe this is an error.",
+                },
+            )
+
+        attempt_count = await self._increment_attempts_async(client_ip)
+        logger.warning(
+            "direct_access_attempt",
+            ip=client_ip,
+            path=path,
+            method=method,
+            service=self.service_name,
+            attempt=attempt_count,
+            max_warnings=self.max_warnings,
+        )
+
+        if attempt_count > self.max_warnings:
+            await self._add_to_blacklist_async(client_ip)
+            return JSONResponse(
+                status_code=403,
+                content={
+                    "error": "access_denied",
+                    "message": (
+                        f"You have been blocked and blacklisted for {self.blacklist_hours} hours "
+                        "due to repeated unauthorized direct access attempts to this microservice."
+                    ),
+                    "code": "IP_BLOCKED_AND_BLACKLISTED",
+                    "proper_access": {
+                        "message": "All API requests must go through the SMSLY Security Gateway.",
+                        "gateway_url": self.gateway_url,
+                        "documentation": f"{self.gateway_url}/docs",
+                    },
+                    "support": "Contact support@trulay.co if you believe this is an error.",
+                },
+            )
+
+        warnings_remaining = self.max_warnings - attempt_count + 1
+        warning_message = (
+            f"⚠️ WARNING: Direct access to this microservice is not allowed. "
+            f"This is attempt {attempt_count} of {self.max_warnings + 1}. "
+            f"You have {warnings_remaining} warning(s) remaining before your IP is blocked."
+        )
+        return JSONResponse(
+            status_code=403,
+            content={
+                "error": "direct_access_forbidden",
+                "message": warning_message,
+                "code": "DIRECT_ACCESS_WARNING",
+                "attempt": attempt_count,
+                "max_attempts": self.max_warnings + 1,
+                "warnings_remaining": warnings_remaining,
+                "proper_access": {
+                    "message": "All API requests must go through the SMSLY Security Gateway.",
+                    "gateway_url": self.gateway_url,
+                    "api_base_url": f"{self.gateway_url}/api/v1",
+                    "documentation": f"{self.gateway_url}/docs",
+                    "example": f"curl -X GET {self.gateway_url}/api/v1/{self.service_name.replace('smsly-', '')}/health",
+                },
+                "why": (
+                    "The Security Gateway provides authentication, rate limiting, "
+                    "audit logging, and threat protection for all API requests. "
+                    "Direct access to microservices bypasses these security controls."
+                ),
+            },
+        )
 
     async def dispatch(self, request: Request, call_next):
         """Process request and enforce direct access protection."""
@@ -563,6 +779,9 @@ class DirectAccessProtectionMiddleware(BaseHTTPMiddleware):
                 ),
             }
         )
+
+
+_ORIG_DAP_DISPATCH = DirectAccessProtectionMiddleware.dispatch
 
 
 def get_direct_access_stats(redis_client, max_keys: int = 10_000) -> dict:

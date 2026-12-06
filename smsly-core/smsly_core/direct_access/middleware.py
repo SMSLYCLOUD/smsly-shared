@@ -198,6 +198,7 @@ class DirectAccessProtectionMiddleware(BaseHTTPMiddleware):
             peer_cert_der=peer_cert_der,
             method=request.method,
             path=request.url.path,
+            warn_on_missing=False,
         )
 
         if result.authenticated:

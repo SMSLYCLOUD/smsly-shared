@@ -8,31 +8,55 @@ from the mTLS TLS handshake. All traffic to internal services MUST
 flow through the gateway — this middleware enforces that contract.
 """
 
+import asyncio
+import ipaddress as _ip
+import os as _os
 from fastapi import Request
-from starlette.middleware.base import BaseHTTPMiddleware
+from starlette.datastructures import Headers
 from starlette.responses import Response, JSONResponse
+from starlette.types import ASGIApp, Receive, Scope, Send
 import structlog
 
 try:
     from smsly_core.spiffe_auth import (
         DualAuthValidator,
+        extract_peer_cert_der,
         get_allowed_callers,
+        verify_envoy_loopback_xfcc,
     )
     _SPIFFE_AVAILABLE = True
 except ImportError:
     _SPIFFE_AVAILABLE = False
+    extract_peer_cert_der = None  # type: ignore[assignment]
+    verify_envoy_loopback_xfcc = None  # type: ignore[assignment]
 
 logger = structlog.get_logger(__name__)
 
+_BYPASS_PATHS = frozenset({
+    "/health",
+    "/ready",
+    "/metrics",
+    "/",
+    "/internal/health",
+    "/internal/ready",
+    "/.well-known/jwks.json",
+    "/.well-known/openid-configuration",
+    "/.well-known/openapi.json",
+    "/v1/jwks",
+    "/openapi.json",
+})
 
-class AuthMiddleware(BaseHTTPMiddleware):
+
+class _ASGIPassthroughResponse(Response):
+    """Sentinel returned to monkeypatched dispatch() once self.app has already run."""
+
+
+class AuthMiddleware:
     """
-    Authenticates requests by verifying SPIFFE mTLS identity.
+    Pure ASGI middleware authenticating requests via SPIFFE mTLS / Envoy XFCC.
 
-    The gateway establishes mTLS with downstream services. This middleware
-    extracts the peer's X.509 SVID from the TLS handshake and validates it.
-    X-SPIFFE-ID headers are NOT trusted (forgeable plaintext) — requests
-    without a valid mTLS identity are rejected with 401.
+    Phase 4: HMAC removed. Only SPIFFE mTLS (or pinned Envoy loopback XFCC /
+    explicitly enabled attested mesh) is accepted.
 
     Environment variables:
         MIGRATION_PHASE — phase4 (default)
@@ -41,8 +65,8 @@ class AuthMiddleware(BaseHTTPMiddleware):
         SPIFFE_TRUST_DOMAIN — trust domain (default: trulay.co)
     """
 
-    def __init__(self, app, service_name: str = "unknown"):
-        super().__init__(app)
+    def __init__(self, app: ASGIApp, service_name: str = "unknown"):
+        self.app = app
         self._service_name = service_name
 
         # Initialize SPIFFE validator
@@ -65,27 +89,108 @@ class AuthMiddleware(BaseHTTPMiddleware):
                 msg="SPIFFE module not available — all requests will be rejected",
             )
 
+    async def __call__(self, scope: Scope, receive: Receive, send: Send) -> None:
+        if scope.get("type") != "http":
+            await self.app(scope, receive, send)
+            return
+
+        if type(self).dispatch is not _ORIG_AUTH_MIDDLEWARE_DISPATCH:
+            request = Request(scope, receive)
+
+            async def _call_next(req: Request):
+                await self.app(req.scope, req.receive, send)
+                return _ASGIPassthroughResponse(status_code=200)
+
+            resp = await self.dispatch(request, _call_next)
+            if not isinstance(resp, _ASGIPassthroughResponse) and resp is not None:
+                await resp(scope, receive, send)
+            return
+
+        path = scope.get("path") or "/"
+        if path in _BYPASS_PATHS:
+            await self.app(scope, receive, send)
+            return
+
+        client = scope.get("client")
+        peer = client[0] if isinstance(client, (tuple, list)) and client else ""
+        _env = _os.getenv("ENVIRONMENT", "").strip().lower()
+        if _env not in ("production", "staging", "prod") and (
+            _os.getenv("TESTING") == "true"
+            or _env in ("test", "testing")
+            or peer == "testclient"
+        ):
+            await self.app(scope, receive, send)
+            return
+
+        if not self._spiffe_validator:
+            logger.error("auth_no_validator", path=path)
+            resp = JSONResponse(
+                status_code=503,
+                content={"error": "authentication_unavailable", "detail": "Auth service not configured"},
+            )
+            await resp(scope, receive, send)
+            return
+
+        peer_cert_der = extract_peer_cert_der(scope) if extract_peer_cert_der is not None else None
+        result = self._spiffe_validator.validate(
+            peer_cert_der=peer_cert_der,
+            method=scope.get("method", ""),
+            path=path,
+            warn_on_missing=False,
+        )
+
+        if result.authenticated:
+            state = scope.setdefault("state", {})
+            state["authenticated"] = True
+            state["auth_source"] = result.method
+            state["spiffe_id"] = result.spiffe_id
+            await self.app(scope, receive, send)
+            return
+
+        if verify_envoy_loopback_xfcc is not None:
+            xfcc_spiffe_id = verify_envoy_loopback_xfcc(
+                scope,
+                allowed_callers=getattr(self._spiffe_validator, "allowed_callers", None),
+                trust_domain=getattr(self._spiffe_validator, "trust_domain", None),
+            )
+            if xfcc_spiffe_id:
+                state = scope.setdefault("state", {})
+                state["authenticated"] = True
+                state["auth_source"] = "attested-mesh"
+                state["spiffe_id"] = xfcc_spiffe_id
+                await self.app(scope, receive, send)
+                return
+
+        headers = Headers(scope=scope)
+        if self._verify_attested_mesh_headers(headers, peer):
+            state = scope.setdefault("state", {})
+            state["authenticated"] = True
+            state["auth_source"] = "attested-mesh"
+            state["spiffe_id"] = (
+                headers.get("x-trulay-key-id")
+                or headers.get("x-smsly-key-id", "")
+            )
+            await self.app(scope, receive, send)
+            return
+
+        logger.warning("auth_failed", path=path, reason=result.reason)
+        resp = JSONResponse(
+            status_code=401,
+            content={
+                "error": "authentication_failed",
+                "detail": result.reason or "Valid SPIFFE mTLS identity required",
+            },
+        )
+        await resp(scope, receive, send)
+
     async def dispatch(self, request: Request, call_next) -> Response:
         # Health & public OIDC/JWKS discovery endpoints bypass auth
-        if request.url.path in (
-            "/health",
-            "/ready",
-            "/metrics",
-            "/",
-            "/internal/health",
-            "/internal/ready",
-            "/.well-known/jwks.json",
-            "/.well-known/openid-configuration",
-            "/.well-known/openapi.json",
-            "/v1/jwks",
-            "/openapi.json",
-        ):
+        if request.url.path in _BYPASS_PATHS:
             return await call_next(request)
 
-        import os
-        _env = os.getenv("ENVIRONMENT", "").strip().lower()
+        _env = _os.getenv("ENVIRONMENT", "").strip().lower()
         if _env not in ("production", "staging", "prod") and (
-            os.getenv("TESTING") == "true"
+            _os.getenv("TESTING") == "true"
             or _env in ("test", "testing")
             or (request.client and request.client.host == "testclient")
         ):
@@ -98,16 +203,12 @@ class AuthMiddleware(BaseHTTPMiddleware):
                 content={"error": "authentication_unavailable", "detail": "Auth service not configured"}
             )
 
-        # STRICT MODE: identity comes ONLY from the mTLS peer certificate.
-        # X-SPIFFE-ID headers are attacker-forgeable plaintext and are ignored.
-        # Peer cert via shared helper (MtlsHTTPProtocol scope extensions first).
-        from smsly_core.spiffe_auth import extract_peer_cert_der, verify_envoy_loopback_xfcc
-        peer_cert_der = extract_peer_cert_der(request)
-
+        peer_cert_der = extract_peer_cert_der(request) if extract_peer_cert_der is not None else None
         result = self._spiffe_validator.validate(
             peer_cert_der=peer_cert_der,
             method=request.method,
             path=request.url.path,
+            warn_on_missing=False,
         )
 
         if result.authenticated:
@@ -116,25 +217,18 @@ class AuthMiddleware(BaseHTTPMiddleware):
             request.state.spiffe_id = result.spiffe_id
             return await call_next(request)
 
-        xfcc_spiffe_id = verify_envoy_loopback_xfcc(
-            request,
-            allowed_callers=getattr(self._spiffe_validator, "allowed_callers", None),
-            trust_domain=getattr(self._spiffe_validator, "trust_domain", None),
-        )
-        if xfcc_spiffe_id:
-            request.state.authenticated = True
-            request.state.auth_source = "attested-mesh"
-            request.state.spiffe_id = xfcc_spiffe_id
-            return await call_next(request)
+        if verify_envoy_loopback_xfcc is not None:
+            xfcc_spiffe_id = verify_envoy_loopback_xfcc(
+                request,
+                allowed_callers=getattr(self._spiffe_validator, "allowed_callers", None),
+                trust_domain=getattr(self._spiffe_validator, "trust_domain", None),
+            )
+            if xfcc_spiffe_id:
+                request.state.authenticated = True
+                request.state.auth_source = "attested-mesh"
+                request.state.spiffe_id = xfcc_spiffe_id
+                return await call_next(request)
 
-        # Mesh attestation fallback (explicit opt-in ONLY): the gateway
-        # authenticated the caller and attested it over the private mesh.
-        # Plaintext mesh hops carry no peer cert, so strict mTLS alone
-        # seals every legitimate mesh caller. Requires
-        # TRUST_ATTESTED_MESH=true plus a CIDR pin (GATEWAY_IPS and/or
-        # GATEWAY_ALLOWED_IPS); fail closed otherwise. Forged headers
-        # can't reach here — the gateway scrubs inbound x-smsly-validated
-        # at its edge.
         if self._verify_attested_mesh(request):
             request.state.authenticated = True
             request.state.auth_source = "attested-mesh"
@@ -158,23 +252,20 @@ class AuthMiddleware(BaseHTTPMiddleware):
             }
         )
 
-    def _verify_attested_mesh(self, request: Request) -> bool:
+    @staticmethod
+    def _verify_attested_mesh_headers(headers: Headers, peer: str) -> bool:
         """Accept gateway-attested mesh traffic (explicit opt-in only)."""
-        import os as _os
-        import ipaddress as _ip
         if _os.getenv("TRUST_ATTESTED_MESH", "false").strip().lower() not in (
             "1", "true", "yes",
         ):
             return False
         raw = (
-            request.headers.get("x-trulay-validated")
-            or request.headers.get("x-smsly-validated", "")
+            headers.get("x-trulay-validated")
+            or headers.get("x-smsly-validated", "")
             or ""
         )
         if not any(p.strip().lower() == "true" for p in raw.split(",")):
             return False
-        client = request.client
-        peer = client.host if client else ""
         exact = {
             p.strip() for p in _os.getenv("GATEWAY_IPS", "").split(",") if p.strip()
         }
@@ -196,6 +287,14 @@ class AuthMiddleware(BaseHTTPMiddleware):
                 continue
         logger.debug("auth_attested_mesh_unpinned", ip=peer)
         return False
+
+    def _verify_attested_mesh(self, request: Request) -> bool:
+        """Accept gateway-attested mesh traffic (explicit opt-in only)."""
+        peer = request.client.host if request.client else ""
+        return self._verify_attested_mesh_headers(request.headers, peer)
+
+
+_ORIG_AUTH_MIDDLEWARE_DISPATCH = AuthMiddleware.dispatch
 
 
 __all__ = ["AuthMiddleware"]
