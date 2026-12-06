@@ -30,7 +30,9 @@ try:
 except Exception:  # pragma: no cover
     def _verify_for_url(url, **kwargs):  # type: ignore
         return True
-GATEWAY_URL = os.getenv("SECURITY_GATEWAY_URL", "http://smsly-security-gateway:3000")
+from .target import resolve_direct_audit_target
+
+GATEWAY_URL, AUDIT_EVENT_PATH = resolve_direct_audit_target()
 SERVICE_NAME = os.getenv("SERVICE_NAME", "unknown-service")
 SERVICE_SECRET = os.getenv("SERVICE_SECRET", "")
 MAX_PAYLOAD_SIZE = 10000  # Max payload bytes to prevent DoS
@@ -905,7 +907,7 @@ class AuditClient:
         try:
             client = await self._get_client()
             response = await client.post(
-                "/api/v1/audit/events",
+                AUDIT_EVENT_PATH,
                 content=body,
                 headers=headers,
                 timeout=AUDIT_TIMEOUT

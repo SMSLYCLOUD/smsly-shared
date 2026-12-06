@@ -39,7 +39,9 @@ try:
 except Exception:  # pragma: no cover
     def _verify_for_url(url, **kwargs):  # type: ignore
         return True
-GATEWAY_URL = os.getenv("SECURITY_GATEWAY_URL", "http://smsly-security-gateway:3000")
+from .target import resolve_direct_audit_target
+
+GATEWAY_URL, AUDIT_EVENT_PATH = resolve_direct_audit_target()
 SERVICE_NAME = os.getenv("SERVICE_NAME", "unknown-service")
 SERVICE_SECRET = os.getenv("SERVICE_SECRET", "")
 AUDIT_ENABLED = os.getenv("AUDIT_ENABLED", "true").lower() == "true"
@@ -157,7 +159,7 @@ class ResilientAuditClient:
             
             client = await self._get_client()
             response = await client.post(
-                "/api/v1/audit/events",
+                AUDIT_EVENT_PATH,
                 content=body,
                 headers=headers,
                 timeout=3.0

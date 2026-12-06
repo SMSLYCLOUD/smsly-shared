@@ -51,9 +51,15 @@ except Exception:  # pragma: no cover
     def _verify_for_url(url, **kwargs):  # type: ignore
         return True
 
+from .target import resolve_direct_audit_target
+
+_DEFAULT_AUDIT_URL, _DEFAULT_AUDIT_PATH = resolve_direct_audit_target()
+
+
 class AuditConfig:
     """Audit client configuration from environment."""
-    GATEWAY_URL = os.getenv("SECURITY_GATEWAY_URL", "http://smsly-security-gateway:3000")
+    GATEWAY_URL = _DEFAULT_AUDIT_URL
+    AUDIT_EVENT_PATH = _DEFAULT_AUDIT_PATH
     SERVICE_NAME = os.getenv("SERVICE_NAME", "unknown-service")
     SERVICE_SECRET = os.getenv("SERVICE_SECRET", "")
     BATCH_SIZE = int(os.getenv("AUDIT_BATCH_SIZE", "10"))
@@ -174,7 +180,7 @@ class AuditClient:
         try:
             client = await self._get_client()
             response = await client.post(
-                "/api/v1/audit/events",
+                getattr(self.config, "AUDIT_EVENT_PATH", "/v1/audit/events"),
                 content=body,
                 headers=headers,
                 timeout=self.config.TIMEOUT
