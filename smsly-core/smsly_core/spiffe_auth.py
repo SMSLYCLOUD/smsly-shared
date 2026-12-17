@@ -453,15 +453,13 @@ def _spiffe_uri_matches_allowed(
     allowed_callers: Optional[Set[str]],
     trust_domain: Optional[str] = None,
 ) -> bool:
-    """Validate SPIFFE URI trust domain and match against explicit allowed_callers when given."""
+    """Validate SPIFFE URI trust domain and match against explicit allowed_callers (fail-closed)."""
     valid = _is_valid_spiffe_id(uri) or bool(
         trust_domain and _is_valid_spiffe_id(uri, trust_domain=trust_domain)
     )
     if not valid:
         return False
-    if allowed_callers is None:
-        return not _is_prod_like_env()
-    if not allowed_callers:
+    if allowed_callers is None or not allowed_callers:
         return False
     if uri in allowed_callers or "*" in allowed_callers:
         return True

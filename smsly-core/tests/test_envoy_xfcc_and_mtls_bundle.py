@@ -108,6 +108,27 @@ def test_extract_verified_xfcc_spiffe_id_validation():
     assert extract_verified_xfcc_spiffe_id(other, allowed_callers=allowed) is None
 
 
+def test_xfcc_none_or_empty_allowed_callers_fails_closed_in_all_envs(monkeypatch):
+    from smsly_core.spiffe_auth import _spiffe_uri_matches_allowed
+
+    uri = "spiffe://trulay.co/service/smsly-analytics-dashboard"
+    xfcc = f"URI={uri}"
+    req_loop = Request(_make_scope(client=("127.0.0.1", 50000), headers={"x-forwarded-client-cert": xfcc}))
+
+    monkeypatch.setenv("TRUST_ENVOY_XFCC", "true")
+    for env_name in ("development", "test", "local", "production", None):
+        if env_name is None:
+            monkeypatch.delenv("ENVIRONMENT", raising=False)
+        else:
+            monkeypatch.setenv("ENVIRONMENT", env_name)
+        assert _spiffe_uri_matches_allowed(uri, None) is False
+        assert _spiffe_uri_matches_allowed(uri, set()) is False
+        assert extract_verified_xfcc_spiffe_id(xfcc, allowed_callers=None) is None
+        assert extract_verified_xfcc_spiffe_id(xfcc, allowed_callers=set()) is None
+        assert verify_envoy_loopback_xfcc(req_loop, allowed_callers=None) is None
+        assert verify_envoy_loopback_xfcc(req_loop, allowed_callers=set()) is None
+
+
 def test_verify_envoy_loopback_xfcc_peer_and_opt_out(monkeypatch):
     # Prod-like env (no ENVIRONMENT/APP_ENV/ENV) requires the explicit opt-in.
     monkeypatch.setenv("TRUST_ENVOY_XFCC", "true")
