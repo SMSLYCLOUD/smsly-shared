@@ -418,18 +418,27 @@ class TestSpiffeAndHeadersHardening:
         assert parsed.signature == headers["X-TRULAY-Signature"]
 
     @pytest.mark.asyncio
-    async def test_redis_rate_limiter_fail_closed_in_production(self):
+    async def test_redis_rate_limiter_fail_closed_in_production(self, monkeypatch):
         from smsly_core.rate_limit import RedisRateLimiter
 
         class FailingRedis:
             async def script_load(self, script):
                 raise RuntimeError("Redis connection refused")
 
+        # Frozen: explicit prod-like forces fail_closed=True even when caller passes False.
+        monkeypatch.setenv("ENVIRONMENT", "production")
+        limiter_forced = RedisRateLimiter(FailingRedis(), rate=10, window=60, fail_closed=False)
+        res_forced = await limiter_forced.check("acct_1")
+        assert res_forced.allowed is False
+        assert res_forced.remaining == 0
+
         limiter_closed = RedisRateLimiter(FailingRedis(), rate=10, window=60, fail_closed=True)
         res_closed = await limiter_closed.check("acct_1")
         assert res_closed.allowed is False
         assert res_closed.remaining == 0
 
+        # Explicit non-prod env: explicit fail_closed=False is honored (fail-open).
+        monkeypatch.setenv("ENVIRONMENT", "test")
         limiter_open = RedisRateLimiter(FailingRedis(), rate=10, window=60, fail_closed=False)
         res_open = await limiter_open.check("acct_1")
         assert res_open.allowed is True
@@ -504,3 +513,45 @@ class TestWebhookValidationFailClosed:
             {"x-original-url": url, "x-twilio-signature": valid_sig},
             body,
         ) is True
+
+
+class TestAuthMiddlewareBypassMatrix:
+    """Frozen Wave5A bypass predicate: unset/unknown/prod always require auth."""
+
+    @pytest.mark.parametrize(
+        "env,testing,expected",
+        [
+            (None, None, False),
+            ("", None, False),
+            ("unknown-env", "true", False),
+            ("production", "true", False),
+            ("staging", "1", False),
+            ("prod", "true", False),
+            ("test", None, True),
+            ("testing", None, True),
+            ("TEST", None, True),
+            ("dev", "true", True),
+            ("development", "1", True),
+            ("local", "true", True),
+            ("dev", None, False),
+            ("development", "", False),
+            ("local", "false", False),
+            ("dev", "yes", False),
+        ],
+    )
+    def test_bypass_matrix(self, monkeypatch, env, testing, expected):
+        import smsly_core.auth_middleware as auth_mod
+        from smsly_core.auth_middleware import AuthMiddleware
+
+        if env is None:
+            monkeypatch.delenv("ENVIRONMENT", raising=False)
+        else:
+            monkeypatch.setenv("ENVIRONMENT", env)
+        if testing is None:
+            monkeypatch.delenv("TESTING", raising=False)
+        else:
+            monkeypatch.setenv("TESTING", testing)
+
+        assert auth_mod._is_auth_bypass_env() is expected
+        assert AuthMiddleware._is_auth_bypass_env() is expected
+        assert AuthMiddleware._is_test_compat() is expected

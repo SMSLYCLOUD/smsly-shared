@@ -47,6 +47,35 @@ from smsly_core.residency import (
 
 logger = structlog.get_logger(__name__)
 
+_PROD_ENVS = {"production", "staging", "prod"}
+_DEV_ENVS = {"test", "testing", "dev", "development", "local"}
+
+
+def _env_name() -> str:
+    for _k in ("ENVIRONMENT", "ENV", "APP_ENV"):
+        _v = os.getenv(_k, "").strip().lower()
+        if _v:
+            return _v
+    return ""
+
+
+def _is_prod_like() -> bool:
+    """Prod-like = explicit prod/staging/prod, unset/empty, or UNKNOWN env (e.g. "live").
+
+    Frozen: only explicit dev/test env names opt out of prod-like; explicit
+    prod-like beats TESTING. Unknown nonempty env therefore fails closed
+    (sslmode=prefer rejected, verifying SSL contexts) exactly like prod.
+    """
+    return _env_name() not in _DEV_ENVS
+
+
+def _is_test_compat() -> bool:
+    if _is_prod_like():
+        return False
+    if _env_name() in _DEV_ENVS:
+        return True
+    return os.getenv("TESTING", "").strip().lower() in {"1", "true"}
+
 
 class Base(DeclarativeBase):
     """Base class for SQLAlchemy models."""
@@ -88,15 +117,22 @@ def prepare_asyncpg_url_and_ssl(raw_url: str) -> tuple[str, Optional[object]]:
     ssl_arg: Optional[object] = None
     if raw_mode is not None:
         mode = str(raw_mode).strip().lower()
+        _insecure_dev = (
+            _is_test_compat()
+            and os.getenv("DATABASE_SSL_INSECURE_DEV", "").strip().lower() in {"1", "true", "yes"}
+        )
         if mode == "disable":
+            if _is_prod_like() and not _insecure_dev:
+                raise ValueError("sslmode=disable is rejected in production-like environments (unset fails closed)")
             ssl_arg = False
-        elif mode in ("verify-ca", "verify-full"):
+        elif mode in ("verify-ca", "verify-full", "require"):
             ssl_arg = ssl.create_default_context()
-        elif mode in ("require", "prefer", "allow"):
-            ctx = ssl.create_default_context()
-            ctx.check_hostname = False
-            ctx.verify_mode = ssl.CERT_NONE
-            ssl_arg = ctx
+        elif mode in ("prefer", "allow"):
+            if _is_prod_like() and not _insecure_dev:
+                raise ValueError(f"sslmode={mode} is rejected in production-like environments; use require/verify-full")
+            ssl_arg = ssl.create_default_context()
+        else:
+            raise ValueError(f"Unsupported sslmode: {mode!r}")
 
     clean_url = parsed.set(query=query).render_as_string(hide_password=False)
     return clean_url, ssl_arg
@@ -324,8 +360,8 @@ def _resolve_target_region(region: Optional[str] = None) -> str:
             return target
 
     strict_eu = _strict_eu_override if _strict_eu_override is not None else is_eu_residency_strict()
-    is_strict = (target == REGION_EU and strict_eu) or (target != REGION_EU and is_region_strict(target))
-    if is_strict:
+    is_strict = _is_prod_like() or (target == REGION_EU and strict_eu) or (target != REGION_EU and is_region_strict(target))
+    if target != REGION_DEFAULT and is_strict:
         suffix = region_env_suffix(target)
         raise DataResidencyError(
             f"Regional database store (DATABASE_URL_{suffix}) is required under strict residency enforcement.",

@@ -40,6 +40,12 @@ except ImportError:
 
 logger = structlog.get_logger(__name__)
 
+# Frozen Wave5A must match database.py:50-51
+_PROD_ENVS = {"production", "staging", "prod"}
+_DEV_ENVS = {"test", "testing", "dev", "development", "local"}
+
+from smsly_core.auth_middleware import AuthMiddleware  # noqa: E402
+
 
 class DirectAccessProtectionMiddleware(BaseHTTPMiddleware):
     """
@@ -241,55 +247,9 @@ class DirectAccessProtectionMiddleware(BaseHTTPMiddleware):
 
     def _verify_attested_mesh(self, request: Request, client_ip: str) -> bool:
         """Accept gateway-attested mesh traffic (explicit opt-in only)."""
-        if os.getenv("TRUST_ATTESTED_MESH", "false").strip().lower() not in (
-            "1", "true", "yes",
-        ):
-            return False
-        raw = (
-            request.headers.get("x-trulay-validated")
-            or request.headers.get("x-smsly-validated", "")
-            or ""
+        return AuthMiddleware._verify_attested_mesh_headers(
+            request.headers, client_ip, request.method, request.url.path
         )
-        if not any(p.strip().lower() == "true" for p in raw.split(",")):
-            return False
-        # Pin: exact IPs (GATEWAY_IPS) and/or CIDRs (GATEWAY_ALLOWED_IPS).
-        # At least one pin must exist AND match — no pin, no trust.
-        exact = {
-            p.strip() for p in os.getenv("GATEWAY_IPS", "").split(",") if p.strip()
-        }
-        pinned = False
-        if client_ip and client_ip in exact:
-            pinned = True
-        else:
-            cidrs = [
-                p.strip() for p in os.getenv("GATEWAY_ALLOWED_IPS", "").split(",")
-                if p.strip()
-            ]
-            try:
-                addr = _ipaddress.ip_address(client_ip)
-            except ValueError:
-                return False
-            for cidr in cidrs:
-                try:
-                    if addr in _ipaddress.ip_network(cidr, strict=False):
-                        pinned = True
-                        break
-                except ValueError:
-                    continue
-        if not pinned:
-            logger.debug(
-                "attested_mesh_unpinned",
-                ip=client_ip,
-                service=self.service_name,
-            )
-            return False
-        logger.debug(
-            "attested_mesh_passed",
-            ip=client_ip,
-            service=self.service_name,
-            path=request.url.path,
-        )
-        return True
     
     async def _handle_direct_access(self, request: Request, client_ip: str, path: str):
         """Handle a direct access attempt."""

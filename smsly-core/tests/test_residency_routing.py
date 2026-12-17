@@ -91,6 +91,95 @@ def test_blind_index_and_identifier_prefix_extraction():
     assert extract_region_from_identifier("org_12345") is None
 
 
+def _clear_blind_index_secrets(monkeypatch):
+    for _k in ("RESIDENCY_DIRECTORY_PEPPER", "ENCRYPTION_KEY", "FIELD_ENCRYPTION_KEY"):
+        monkeypatch.delenv(_k, raising=False)
+
+
+def test_blind_index_requires_secret_when_env_unset(monkeypatch):
+    _clear_blind_index_secrets(monkeypatch)
+    for _k in ("ENVIRONMENT", "DJANGO_ENV", "APP_ENV"):
+        monkeypatch.delenv(_k, raising=False)
+    with pytest.raises(RuntimeError) as exc_info:
+        blind_index_email("alice@example.de")
+    assert str(exc_info.value) == (
+        "RESIDENCY_DIRECTORY_PEPPER (or ENCRYPTION_KEY / FIELD_ENCRYPTION_KEY) "
+        "must be configured for blind_index_email."
+    )
+
+
+def test_blind_index_requires_secret_in_test_env(monkeypatch):
+    _clear_blind_index_secrets(monkeypatch)
+    monkeypatch.setenv("ENVIRONMENT", "test")
+    monkeypatch.delenv("DJANGO_ENV", raising=False)
+    monkeypatch.delenv("APP_ENV", raising=False)
+    # Whitespace-only values count as absent (explicit pepper and env chain).
+    monkeypatch.setenv("RESIDENCY_DIRECTORY_PEPPER", "   ")
+    monkeypatch.setenv("ENCRYPTION_KEY", " ")
+    with pytest.raises(RuntimeError) as exc_info:
+        blind_index_email("alice@example.de", pepper="  ")
+    assert str(exc_info.value) == (
+        "RESIDENCY_DIRECTORY_PEPPER (or ENCRYPTION_KEY / FIELD_ENCRYPTION_KEY) "
+        "must be configured for blind_index_email."
+    )
+
+
+def test_sanitized_error_middleware_prod_like_predicate():
+    from smsly_core.security_headers import SanitizedErrorMiddleware
+
+    async def _dummy_app(scope, receive, send):
+        pass
+
+    for _env in ("production", "prod", "staging", "", "unknown", " Production ", "LIVE"):
+        assert SanitizedErrorMiddleware(_dummy_app, environment=_env).is_production is True
+    for _env in ("test", "testing", "dev", "development", "local", " TEST ", "Local"):
+        assert SanitizedErrorMiddleware(_dummy_app, environment=_env).is_production is False
+    # Default arg remains "production".
+    assert SanitizedErrorMiddleware(_dummy_app).is_production is True
+
+
+@pytest.mark.asyncio
+async def test_health_component_checks_return_generic_error():
+    from smsly_core.health import check_database, check_redis
+
+    class _FailingRedis:
+        async def ping(self):
+            raise RuntimeError("redis-secret-detail")
+
+    class _FailingEngine:
+        def connect(self):
+            raise RuntimeError("db-secret-detail")
+
+    redis_health = await check_redis(_FailingRedis())
+    assert redis_health.status == "error"
+    assert redis_health.error == "Internal server error"
+    assert "secret" not in (redis_health.error or "")
+
+    db_health = await check_database(_FailingEngine())
+    assert db_health.status == "error"
+    assert db_health.error == "Internal server error"
+    assert "secret" not in (db_health.error or "")
+
+
+def test_health_custom_check_returns_generic_error_without_leaking():
+    from smsly_core.health import create_health_router
+
+    async def _failing_check():
+        raise RuntimeError("custom-secret-detail")
+
+    app = FastAPI()
+    app.include_router(create_health_router("svc", custom_checks={"custom": _failing_check}))
+    client = TestClient(app, raise_server_exceptions=False)
+    resp = client.get("/health")
+    assert resp.status_code == 200
+    assert "custom-secret-detail" not in resp.text
+    assert resp.json()["components"]["custom"] == {
+        "status": "error",
+        "latency_ms": None,
+        "error": "Internal server error",
+    }
+
+
 @pytest.mark.asyncio
 async def test_multi_region_sqlalchemy_routing_isolates_eu_and_default_dbs(tmp_path):
     default_db = f"sqlite+aiosqlite:///{(tmp_path / 'default.db').as_posix()}"

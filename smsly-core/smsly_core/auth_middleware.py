@@ -9,8 +9,11 @@ flow through the gateway — this middleware enforces that contract.
 """
 
 import asyncio
+import hashlib
+import hmac
 import ipaddress as _ip
 import os as _os
+import time as _time
 from fastapi import Request
 from starlette.datastructures import Headers
 from starlette.responses import Response, JSONResponse
@@ -31,6 +34,24 @@ except ImportError:
     verify_envoy_loopback_xfcc = None  # type: ignore[assignment]
 
 logger = structlog.get_logger(__name__)
+
+# Frozen Wave5A must match database.py:50-51
+_PROD_ENVS = {"production", "staging", "prod"}
+_DEV_ENVS = {"test", "testing", "dev", "development", "local"}
+
+
+def _is_auth_bypass_env() -> bool:
+    env = _os.getenv("ENVIRONMENT", "").strip().lower()
+    if env in {"test", "testing"}:
+        return True
+    # TESTING only counts in {"1", "true"} and never overrides prod-like/unknown envs.
+    return env in _DEV_ENVS and _os.getenv("TESTING", "").strip().lower() in {"1", "true"}
+
+
+def _is_prod_like() -> bool:
+    """Prod-like := env not in _DEV_ENVS (unset/empty/unknown/prod all fail closed)."""
+    return _os.getenv("ENVIRONMENT", "").strip().lower() not in _DEV_ENVS
+
 
 _BYPASS_PATHS = frozenset({
     "/health",
@@ -113,12 +134,7 @@ class AuthMiddleware:
 
         client = scope.get("client")
         peer = client[0] if isinstance(client, (tuple, list)) and client else ""
-        _env = _os.getenv("ENVIRONMENT", "").strip().lower()
-        if _env not in ("production", "staging", "prod") and (
-            _os.getenv("TESTING") == "true"
-            or _env in ("test", "testing")
-            or peer == "testclient"
-        ):
+        if _is_auth_bypass_env():
             await self.app(scope, receive, send)
             return
 
@@ -162,7 +178,7 @@ class AuthMiddleware:
                 return
 
         headers = Headers(scope=scope)
-        if self._verify_attested_mesh_headers(headers, peer):
+        if self._verify_attested_mesh_headers(headers, peer, method=scope.get("method", ""), path=path):
             state = scope.setdefault("state", {})
             state["authenticated"] = True
             state["auth_source"] = "attested-mesh"
@@ -188,12 +204,7 @@ class AuthMiddleware:
         if request.url.path in _BYPASS_PATHS:
             return await call_next(request)
 
-        _env = _os.getenv("ENVIRONMENT", "").strip().lower()
-        if _env not in ("production", "staging", "prod") and (
-            _os.getenv("TESTING") == "true"
-            or _env in ("test", "testing")
-            or (request.client and request.client.host == "testclient")
-        ):
+        if _is_auth_bypass_env():
             return await call_next(request)
 
         if not self._spiffe_validator:
@@ -253,8 +264,33 @@ class AuthMiddleware:
         )
 
     @staticmethod
-    def _verify_attested_mesh_headers(headers: Headers, peer: str) -> bool:
-        """Accept gateway-attested mesh traffic (explicit opt-in only)."""
+    def _attestation_secret() -> str:
+        for _k in ("GATEWAY_ATTESTATION_SECRET", "TRUST_ATTESTED_MESH_SECRET", "INTERNAL_API_SECRET", "GATEWAY_SIGNING_SECRET", "SERVICE_SECRET"):
+            _v = _os.getenv(_k, "").strip()
+            if _v:
+                return _v
+        return ""
+
+    # Alias for callers/tests that access the helper via the class.
+    _is_auth_bypass_env = staticmethod(_is_auth_bypass_env)
+
+    @staticmethod
+    def _is_test_compat() -> bool:
+        # NOTE: name collision with smsly_core.database._is_test_compat, which
+        # differs (any _DEV_ENVS env is compat there). Here it is the same
+        # predicate as _is_auth_bypass_env: test/testing, or dev env + TESTING.
+        return _is_auth_bypass_env()
+
+    @staticmethod
+    def _verify_attested_mesh_headers(headers: Headers, peer: str, method: str = "", path: str = "") -> bool:
+        """Accept gateway-attested mesh traffic only with a signed attestation.
+
+        Requires TRUST_ATTESTED_MESH opt-in, a pinned gateway peer (exact
+        GATEWAY_IPS or GATEWAY_ALLOWED_IPS CIDR), validated=true, AND an
+        HMAC-SHA256 signature over method/path/key-id/validated/timestamp
+        (fresh, 300s) using a configured attestation secret. Bare
+        validated+CIDR is accepted only in explicit test/dev compat.
+        """
         if _os.getenv("TRUST_ATTESTED_MESH", "false").strip().lower() not in (
             "1", "true", "yes",
         ):
@@ -266,32 +302,72 @@ class AuthMiddleware:
         )
         if not any(p.strip().lower() == "true" for p in raw.split(",")):
             return False
+        pinned = False
         exact = {
             p.strip() for p in _os.getenv("GATEWAY_IPS", "").split(",") if p.strip()
         }
         if peer and peer in exact:
-            return True
-        try:
-            addr = _ip.ip_address(peer)
-        except ValueError:
-            return False
-        for cidr in (
-            p.strip() for p in _os.getenv("GATEWAY_ALLOWED_IPS", "").split(",")
-            if p.strip()
-        ):
+            pinned = True
+        else:
             try:
-                if addr in _ip.ip_network(cidr, strict=False):
-                    logger.debug("auth_attested_mesh_passed", ip=peer)
-                    return True
+                addr = _ip.ip_address(peer)
             except ValueError:
-                continue
-        logger.debug("auth_attested_mesh_unpinned", ip=peer)
+                addr = None
+            if addr is not None:
+                for cidr in (
+                    p.strip() for p in _os.getenv("GATEWAY_ALLOWED_IPS", "").split(",")
+                    if p.strip()
+                ):
+                    try:
+                        if addr in _ip.ip_network(cidr, strict=False):
+                            pinned = True
+                            break
+                    except ValueError:
+                        continue
+        if not pinned:
+            logger.debug("auth_attested_mesh_unpinned", ip=peer)
+            return False
+        secret = AuthMiddleware._attestation_secret()
+        sig = (
+            headers.get("x-trulay-attestation")
+            or headers.get("x-smsly-attestation", "")
+            or ""
+        ).strip().lower()
+        ts_raw = (
+            headers.get("x-trulay-attestation-timestamp")
+            or headers.get("x-smsly-attestation-timestamp", "")
+            or ""
+        ).strip()
+        key_id = (
+            headers.get("x-trulay-key-id")
+            or headers.get("x-smsly-key-id", "")
+            or ""
+        ).strip()
+        secret_configured = bool(secret)
+        if secret_configured or _is_prod_like():
+            if not (secret and sig and ts_raw):
+                return False
+            try:
+                if abs(int(_time.time()) - int(ts_raw)) > 300:
+                    return False
+            except (ValueError, TypeError):
+                return False
+            canonical = "\n".join([str(method or "").upper(), str(path or ""), key_id, "true", ts_raw])
+            expected = hmac.new(secret.encode(), canonical.encode(), hashlib.sha256).hexdigest()
+            if hmac.compare_digest(expected, sig):
+                logger.debug("auth_attested_mesh_signed_passed", ip=peer)
+                return True
+            return False
+        if not secret_configured and not _is_prod_like() and AuthMiddleware._is_test_compat():
+            return True
         return False
 
     def _verify_attested_mesh(self, request: Request) -> bool:
         """Accept gateway-attested mesh traffic (explicit opt-in only)."""
         peer = request.client.host if request.client else ""
-        return self._verify_attested_mesh_headers(request.headers, peer)
+        return self._verify_attested_mesh_headers(
+            request.headers, peer, method=request.method, path=request.url.path
+        )
 
 
 _ORIG_AUTH_MIDDLEWARE_DISPATCH = AuthMiddleware.dispatch

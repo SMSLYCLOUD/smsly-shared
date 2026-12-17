@@ -21,6 +21,7 @@ async def mock_app(scope: Scope, receive: Receive, send: Send):
 from starlette.testclient import TestClient
 
 def create_client(secret="test-secret"):
+    os.environ["ENVIRONMENT"] = "production"
     os.environ["GATEWAY_SECRET"] = secret
     os.environ["GATEWAY_IPS"] = "10.0.0.1"
 
@@ -346,3 +347,65 @@ def test_whitelist_ignores_existing_blacklist(monkeypatch):
     import asyncio as _asyncio
     result = _asyncio.run(mw.dispatch(Request(scope, receive), downstream))
     assert getattr(result, "status_code", None) == 200
+
+
+# ------------------------------------------------------- Wave5A residuals
+# Legacy direct_access/ip_utils duplicates direct_access_protection
+# semantics: internal-prefix peers are trusted only in explicit dev
+# envs when GATEWAY_IPS is unset; an explicit GATEWAY_IPS pin works in
+# any env. ENVIRONMENT/GATEWAY_IPS are monkeypatched (restored after
+# each test) because create_client() above sets them via os.environ.
+
+def test_ip_utils_unset_env_internal_ip_not_trusted(monkeypatch):
+    import smsly_core.direct_access.ip_utils as ip_utils
+    monkeypatch.setattr(ip_utils, "GATEWAY_IPS", set())
+    monkeypatch.delenv("ENVIRONMENT", raising=False)
+    assert not ip_utils.is_gateway_ip("172.30.5.23")
+    assert not ip_utils.is_gateway_ip("10.0.0.5")
+    assert not ip_utils.is_gateway_ip("127.0.0.1")
+
+
+def test_ip_utils_non_dev_env_internal_ip_not_trusted(monkeypatch):
+    import smsly_core.direct_access.ip_utils as ip_utils
+    monkeypatch.setattr(ip_utils, "GATEWAY_IPS", set())
+    for env in ["", "production", "staging", "prod", "unknown-env"]:
+        if env:
+            monkeypatch.setenv("ENVIRONMENT", env)
+        else:
+            monkeypatch.delenv("ENVIRONMENT", raising=False)
+        assert not ip_utils.is_gateway_ip("172.30.5.23"), env
+
+
+def test_ip_utils_dev_env_internal_ip_trusted(monkeypatch):
+    import smsly_core.direct_access.ip_utils as ip_utils
+    monkeypatch.setattr(ip_utils, "GATEWAY_IPS", set())
+    for env in ["test", "testing", "dev", "development", "local"]:
+        monkeypatch.setenv("ENVIRONMENT", env)
+        assert ip_utils.is_gateway_ip("172.30.5.23"), env
+        assert not ip_utils.is_gateway_ip("203.0.113.9"), env
+
+
+def test_ip_utils_explicit_gateway_ips_pin_works_in_prod(monkeypatch):
+    import smsly_core.direct_access.ip_utils as ip_utils
+    monkeypatch.setattr(ip_utils, "GATEWAY_IPS", {"10.0.0.1"})
+    monkeypatch.setenv("ENVIRONMENT", "production")
+    assert ip_utils.is_gateway_ip("10.0.0.1")
+    # Pin configured => no internal-prefix fallback for other peers.
+    assert not ip_utils.is_gateway_ip("172.30.5.23")
+    assert not ip_utils.is_gateway_ip("203.0.113.9")
+    assert not ip_utils.is_gateway_ip("")
+
+
+def test_direct_access_stats_generic_error_hides_exception():
+    from smsly_core.direct_access.stats import get_direct_access_stats
+
+    sentinel = "SENTINEL_STATS_LEAK_12345"
+
+    class _FailingRedis:
+        def scan_iter(self, match=None, count=None):
+            raise RuntimeError(sentinel)
+
+    result = get_direct_access_stats(_FailingRedis())
+    assert result == {"error": "Internal server error"}
+    assert sentinel not in str(result)
+    assert "RuntimeError" not in str(result)

@@ -5,7 +5,14 @@ In-memory metrics for when prometheus_client is not available.
 """
 
 import asyncio
+import math
 from typing import Dict, Any
+
+
+def _nearest_rank(sorted_values: list, p: float) -> float:
+    n = len(sorted_values)
+    idx = max(0, min(n - 1, math.ceil(p * n - 1e-12) - 1))
+    return float(sorted_values[idx])
 
 
 class SimpleInterServiceMetrics:
@@ -47,9 +54,9 @@ class SimpleInterServiceMetrics:
                 stats[key] = {
                     "count": len(values),
                     "avg_ms": sum(values) / len(values) * 1000,
-                    "p50_ms": sorted_values[len(values) // 2] * 1000,
-                    "p95_ms": sorted_values[int(len(values) * 0.95)] * 1000,
-                    "p99_ms": sorted_values[int(len(values) * 0.99)] * 1000,
+                    "p50_ms": _nearest_rank(sorted_values, 0.50) * 1000,
+                    "p95_ms": _nearest_rank(sorted_values, 0.95) * 1000,
+                    "p99_ms": _nearest_rank(sorted_values, 0.99) * 1000,
                 }
         return stats
 

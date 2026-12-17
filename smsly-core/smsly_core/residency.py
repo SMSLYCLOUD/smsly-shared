@@ -288,14 +288,21 @@ def extract_region_from_identifier(value: Optional[str]) -> Optional[str]:
     return None
 
 
+# Frozen Wave 5A must match database.py:50-51.
+_PROD_ENVS = {"production", "staging", "prod"}
+_DEV_ENVS = {"test", "testing", "dev", "development", "local"}
+
+
+def _env_name() -> str:
+    for _k in ("ENVIRONMENT", "DJANGO_ENV", "APP_ENV"):
+        _v = os.getenv(_k, "").strip().lower()
+        if _v:
+            return _v
+    return ""
+
+
 def _is_production_env() -> bool:
-    env = (
-        os.getenv("ENVIRONMENT")
-        or os.getenv("DJANGO_ENV")
-        or os.getenv("APP_ENV")
-        or ""
-    ).strip().lower()
-    return env in ("production", "prod", "staging")
+    return _env_name() not in _DEV_ENVS
 
 
 def blind_index_email(email: str, *, pepper: Optional[str] = None) -> str:
@@ -307,7 +314,7 @@ def blind_index_email(email: str, *, pepper: Optional[str] = None) -> str:
 
     Pepper resolution order is unified across Gateway & Backend:
     explicit ``pepper`` -> ``RESIDENCY_DIRECTORY_PEPPER`` -> ``ENCRYPTION_KEY`` -> ``FIELD_ENCRYPTION_KEY``.
-    Fails closed in production when no secret is configured.
+    Fails closed in every environment when no secret is configured.
     """
     normalized = str(email or "").strip().lower()
     if not normalized:
@@ -319,12 +326,7 @@ def blind_index_email(email: str, *, pepper: Optional[str] = None) -> str:
         or (os.getenv("FIELD_ENCRYPTION_KEY") or "").strip()
     )
     if not secret:
-        if _is_production_env():
-            raise RuntimeError(
-                "RESIDENCY_DIRECTORY_PEPPER (or ENCRYPTION_KEY / FIELD_ENCRYPTION_KEY) "
-                "must be configured in production for blind_index_email()."
-            )
-        secret = "trulay-dev-residency-pepper"
+        raise RuntimeError("RESIDENCY_DIRECTORY_PEPPER (or ENCRYPTION_KEY / FIELD_ENCRYPTION_KEY) must be configured for blind_index_email.")
     digest = hmac.new(
         secret.encode("utf-8"),
         normalized.encode("utf-8"),

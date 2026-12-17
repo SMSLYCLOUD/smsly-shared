@@ -34,6 +34,27 @@ class SignalType(str, Enum):
     CARRIER = "carrier"                   # Carrier reputation
 
 
+def _validate_confidence(confidence: Any) -> float:
+    """Return ``confidence`` if it is a real number in [0.0, 1.0].
+
+    Raises:
+        ValueError: If confidence is a bool, a non-number, NaN/inf, or
+            outside [0.0, 1.0]. Callers must not clamp-and-continue: a
+            negative confidence would flip a -50 penalty into a +50 bonus
+            when weighted into the score.
+    """
+    if isinstance(confidence, bool) or not isinstance(confidence, (int, float)):
+        raise ValueError(
+            f"confidence must be a number between 0.0 and 1.0, got {confidence!r}"
+        )
+    value = float(confidence)
+    if not (0.0 <= value <= 1.0):
+        raise ValueError(
+            f"confidence must be between 0.0 and 1.0, got {confidence!r}"
+        )
+    return value
+
+
 @dataclass
 class TrustSignal:
     """Individual trust signal from any source."""
@@ -44,7 +65,12 @@ class TrustSignal:
     reason: str                           # Human-readable explanation
     timestamp: datetime = field(default_factory=lambda: datetime.now(timezone.utc))
     evidence: Dict[str, Any] = field(default_factory=dict)
-    
+
+    def __post_init__(self) -> None:
+        # Fail fast at construction; compute_trust re-validates at
+        # consumption time (dataclass instances are mutable).
+        self.confidence = _validate_confidence(self.confidence)
+
     def to_dict(self) -> Dict[str, Any]:
         return {
             "source": self.source,
@@ -66,7 +92,7 @@ class TrustScore:
     device_change_detected: bool
     location_anomaly_detected: bool
     recommendation: Literal["allow", "step_up", "block"]
-    step_up_method: Optional[str] = None  # "sms_otp", "email", "biometric"
+    step_up_method: Optional[str] = None  # "email" / "biometric" (never "sms_otp")
     session_id: Optional[str] = None
     computed_at: datetime = field(default_factory=lambda: datetime.now(timezone.utc))
     
@@ -157,28 +183,49 @@ class TrustScoreEngine:
             signals.extend(provider_signals)
         
         # 2. Check device fingerprint
+        # attempted = input present; verified = check produced a signal
+        # (positive OR negative counts). A missing DB / failed check
+        # returns None from _check_* and is therefore unverified.
+        attempted_checks = 0
+        verified_checks = 0
         if device_fingerprint:
+            attempted_checks += 1
             device_signal = await self._check_device(phone_hash, device_fingerprint)
             if device_signal:
+                verified_checks += 1
                 signals.append(device_signal)
-        
+
         # 3. Check location/IP
         if ip_address:
+            attempted_checks += 1
             location_signal = await self._check_location(phone_hash, ip_address)
             if location_signal:
+                verified_checks += 1
                 signals.append(location_signal)
-        
+
         # 4. Check existing session (continuous auth)
         if session_id:
+            attempted_checks += 1
             session_signal = await self._check_session(session_id, phone_hash, device_fingerprint, ip_address)
             if session_signal:
+                verified_checks += 1
                 signals.append(session_signal)
-        
+
         # 5. Calculate final score
         for signal in signals:
-            weighted_contribution = int(signal.score_contribution * signal.confidence)
+            # Re-validate at consumption (signals are mutable after
+            # construction). Never clamp-and-continue: an out-of-range
+            # confidence raises instead of flipping a penalty to a bonus.
+            confidence = _validate_confidence(signal.confidence)
+            weighted_contribution = int(signal.score_contribution * confidence)
             base_score += weighted_contribution
-        
+
+        # Penalty: -10 per attempted-but-unverified check, capped at
+        # -30, applied before the clamp. No fake signal is inserted.
+        unverified_checks = max(0, attempted_checks - verified_checks)
+        coverage_penalty = min(30, unverified_checks * 10)
+        base_score -= coverage_penalty
+
         # Clamp to 0-100
         final_score = max(0, min(100, base_score))
         
@@ -190,7 +237,27 @@ class TrustScoreEngine:
         risk_level, recommendation, step_up = self._determine_outcome(
             final_score, sim_swap, device_change, location_anomaly
         )
-        
+
+        # No signals / no provider telemetry is NOT a neutral pass:
+        # the base-50 starting score must never result in "allow".
+        # Fail closed to a non-SMS step-up (email/biometric channel;
+        # SMS OTP is unsafe when the phone channel itself is unverified).
+        if not signals:
+            risk_level, recommendation, step_up = "neutral", "step_up", "email"
+
+        # Coverage gate: attempted>0 and verified<attempted => never
+        # "allow". Force step_up/email and cap risk at neutral unless
+        # already suspicious/blocked. A "block" outcome is stricter
+        # than step_up and is preserved. attempted==0 is unchanged
+        # (provider-only compatibility).
+        if attempted_checks > 0 and verified_checks < attempted_checks:
+            if risk_level == "trusted":
+                risk_level = "neutral"
+            if recommendation == "allow":
+                recommendation, step_up = "step_up", "email"
+            elif recommendation == "step_up":
+                step_up = "email"
+
         logger.info(
             "trust_score_computed",
             phone=phone[:6] + "****",
@@ -198,6 +265,9 @@ class TrustScoreEngine:
             risk_level=risk_level,
             recommendation=recommendation,
             signal_count=len(signals),
+            attempted_checks=attempted_checks,
+            verified_checks=verified_checks,
+            coverage_penalty=coverage_penalty,
         )
         
         return TrustScore(
@@ -461,21 +531,30 @@ class TrustScoreEngine:
         device_change: bool,
         location_anomaly: bool,
     ) -> tuple[str, str, Optional[str]]:
-        """Determine risk level, recommendation, and step-up method."""
-        
-        # Critical: Recent SIM swap always requires step-up
+        """Determine risk level, recommendation, and step-up method.
+
+        Step-up never uses ``sms_otp``: after a SIM swap (or any other
+        phone-channel doubt) an SMS code may be delivered to the
+        attacker's SIM. Step-up uses the email/biometric channel
+        (``"email"`` here; no alternative channel is assumed beyond
+        that, and sub-threshold scores block outright). ``allow`` is
+        granted only at/above TRUSTED_THRESHOLD (75) -- the neutral
+        base score (50) is never an allow.
+        """
+        # Critical: Recent SIM swap always requires step-up, never SMS OTP
+        # (the swapped SIM is precisely what sms_otp would be sent to).
         if sim_swap:
-            return "suspicious", "step_up", "sms_otp"
-        
-        # Score-based decisions
+            return "suspicious", "step_up", "email"
+
+        # Score-based decisions (thresholds 75/40/20 preserved)
         if score >= self.TRUSTED_THRESHOLD:
             return "trusted", "allow", None
         elif score >= self.SUSPICIOUS_THRESHOLD:
-            if device_change or location_anomaly:
-                return "neutral", "step_up", "sms_otp"
-            return "neutral", "allow", None
+            # device_change / location_anomaly are subsumed here: every
+            # sub-trusted score in this band steps up, never allows.
+            return "neutral", "step_up", "email"
         elif score >= self.BLOCKED_THRESHOLD:
-            return "suspicious", "step_up", "sms_otp"
+            return "suspicious", "step_up", "email"
         else:
             return "blocked", "block", None
     

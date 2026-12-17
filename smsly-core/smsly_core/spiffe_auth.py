@@ -37,6 +37,7 @@ import ipaddress
 import logging
 import os
 from dataclasses import dataclass
+from datetime import datetime, timezone
 from typing import Dict, Optional, Set
 
 class _StdlibKwargsLogger:
@@ -97,10 +98,23 @@ except ImportError:
 
 SPIFFE_TRUST_DOMAIN = os.getenv("SPIFFE_TRUST_DOMAIN", "trulay.co")
 SPIFFE_ID_PREFIX = f"spiffe://{SPIFFE_TRUST_DOMAIN}/service/"
-_LEGACY_SPIFFE_TRUST_DOMAINS = ("ecosystem.local",)
+_LEGACY_SPIFFE_TRUST_DOMAINS = ("ecosystem.local", "trulay.co")
+_DEV_ENVS = frozenset({"test", "testing", "dev", "development", "local"})
 
 # SPIFFE OID: 1.3.6.1.4.1.57264.1.1
 SPIFFE_OID_DOTTED = "1.3.6.1.4.1.57264.1.1"
+
+
+def _is_prod_like_env() -> bool:
+    """Frozen env classification: prod_like = env not in _DEV_ENVS."""
+    env = (
+        os.getenv("ENVIRONMENT")
+        or os.getenv("RATE_LIMIT_ENVIRONMENT")
+        or os.getenv("APP_ENV")
+        or os.getenv("ENV")
+        or ""
+    ).strip().lower()
+    return env not in _DEV_ENVS
 
 
 def extract_peer_cert_der(request_or_scope) -> Optional[bytes]:
@@ -264,32 +278,79 @@ def _extract_spiffe_from_cert_obj(
     cert,
     trust_domain: Optional[str] = None,
 ) -> Optional[str]:
-    """Extract SPIFFE ID from a cryptography.x509.Certificate object."""
+    """Extract SPIFFE ID from a cryptography.x509.Certificate object.
+
+    Enforces X.509 validity window (notBefore <= now < notAfter) and the
+    SPIFFE X.509-SVID single-URI-SAN rule: certificates outside their
+    validity window or containing multiple URI SAN entries (or disagreeing
+    OID vs URI SAN) are rejected.
+    """
     try:
         from cryptography import x509
+
+        now = datetime.now(timezone.utc)
+        nb = getattr(cert, "not_valid_before_utc", None)
+        if nb is None:
+            nb = cert.not_valid_before
+        na = getattr(cert, "not_valid_after_utc", None)
+        if na is None:
+            na = cert.not_valid_after
+        if nb.tzinfo is None:
+            nb = nb.replace(tzinfo=timezone.utc)
+        if na.tzinfo is None:
+            na = na.replace(tzinfo=timezone.utc)
+        if not (nb <= now < na):
+            logger.warning(
+                "spiffe_cert_outside_validity_window",
+                not_before=nb.isoformat(),
+                not_after=na.isoformat(),
+            )
+            return None
+
+        oid_spiffe_id: Optional[str] = None
+        san_spiffe_id: Optional[str] = None
 
         # Method 1: SPIFFE OID extension
         SPIFFE_OID = x509.ObjectIdentifier(SPIFFE_OID_DOTTED)
         try:
             san_ext = cert.extensions.get_extension_for_oid(SPIFFE_OID)
-            spiffe_id = str(san_ext.value.value)
-            if _is_valid_spiffe_id(spiffe_id, trust_domain=trust_domain):
-                return spiffe_id
+            raw_oid_val = san_ext.value.value
+            candidate = raw_oid_val.decode("utf-8", errors="strict") if isinstance(raw_oid_val, bytes) else str(raw_oid_val)
+            if not _is_valid_spiffe_id(candidate, trust_domain=trust_domain):
+                logger.warning("spiffe_oid_invalid", candidate=candidate)
+                return None
+            oid_spiffe_id = candidate
         except x509.ExtensionNotFound:
             pass
+        except UnicodeDecodeError:
+            return None
 
-        # Method 2: URI SAN entries
+        # Method 2: URI SAN entries (SPIFFE spec mandates strictly ONE URI SAN)
         try:
             san_ext = cert.extensions.get_extension_for_class(
                 x509.SubjectAlternativeName
             )
-            for uri in san_ext.value.get_values_for_type(
-                x509.UniformResourceIdentifier
-            ):
-                if uri.startswith("spiffe://") and _is_valid_spiffe_id(uri, trust_domain=trust_domain):
-                    return uri
+            uris = list(
+                san_ext.value.get_values_for_type(
+                    x509.UniformResourceIdentifier
+                )
+            )
+            if len(uris) != 1:
+                logger.warning("spiffe_san_uri_count_invalid", uri_count=len(uris))
+                return None
+            uri = uris[0]
+            if not uri.startswith("spiffe://") or not _is_valid_spiffe_id(uri, trust_domain=trust_domain):
+                logger.warning("spiffe_uri_san_invalid", uri=uri)
+                return None
+            san_spiffe_id = uri
         except x509.ExtensionNotFound:
             pass
+
+        if oid_spiffe_id and san_spiffe_id and oid_spiffe_id != san_spiffe_id:
+            logger.warning("spiffe_oid_san_mismatch", oid=oid_spiffe_id, san=san_spiffe_id)
+            return None
+
+        return oid_spiffe_id or san_spiffe_id
 
     except ImportError:
         pass
@@ -298,44 +359,49 @@ def _extract_spiffe_from_cert_obj(
 
 
 def _is_valid_spiffe_id(spiffe_id: str, trust_domain: Optional[str] = None) -> bool:
-    """Validate SPIFFE ID format and trust domain."""
+    """Validate SPIFFE ID format, URI hygiene (no traversal/query/fragment), and trust domain."""
     if not spiffe_id or not isinstance(spiffe_id, str):
         return False
     if not spiffe_id.startswith("spiffe://"):
+        return False
+    # Reject control chars, whitespace, query, fragment, backslash, percent-encoding, userinfo
+    if any(
+        c.isspace() or ord(c) < 0x20 or ord(c) == 0x7F or c in "?#\\%@"
+        for c in spiffe_id
+    ):
+        return False
+
+    rest = spiffe_id[len("spiffe://"):]
+    domain, sep, workload_path = rest.partition("/")
+    if not domain or not sep or not workload_path:
+        return False
+    if ":" in domain or ".." in domain:
         return False
 
     if trust_domain is not None:
         td = trust_domain.strip()
         if not td:
             return False
-        allowed_domains = (td,)
+        allowed_domains = {td}
     else:
+        allowed_domains = {SPIFFE_TRUST_DOMAIN, *_LEGACY_SPIFFE_TRUST_DOMAINS}
         env_td = os.getenv("SPIFFE_TRUST_DOMAIN", "").strip()
         if env_td:
-            allowed_domains = (env_td, SPIFFE_TRUST_DOMAIN)
-        else:
-            allowed_domains = (SPIFFE_TRUST_DOMAIN, *_LEGACY_SPIFFE_TRUST_DOMAINS)
+            allowed_domains.add(env_td)
 
-    matched_prefix = None
-    for td in allowed_domains:
-        candidate_prefix = f"spiffe://{td}/"
-        if spiffe_id.startswith(candidate_prefix):
-            matched_prefix = candidate_prefix
-            break
-    if matched_prefix is None:
+    if domain not in allowed_domains:
         return False
 
-    workload_path = spiffe_id[len(matched_prefix):]
-    if not workload_path or any(c.isspace() for c in workload_path):
-        return False
     if (
         ".." in workload_path
-        or "?" in workload_path
-        or "#" in workload_path
         or "//" in workload_path
         or workload_path.startswith("/")
         or workload_path.endswith("/")
     ):
+        return False
+
+    segments = workload_path.split("/")
+    if any(seg in ("", ".", "..") for seg in segments):
         return False
     if workload_path == "service":
         return False
@@ -394,7 +460,7 @@ def _spiffe_uri_matches_allowed(
     if not valid:
         return False
     if allowed_callers is None:
-        return True
+        return not _is_prod_like_env()
     if not allowed_callers:
         return False
     if uri in allowed_callers or "*" in allowed_callers:
@@ -451,9 +517,9 @@ def extract_verified_xfcc_spiffe_id(
             val = val[1:-1].replace('\\"', '"').replace("\\\\", "\\")
         if val.startswith("spiffe://"):
             spiffe_uris.append(val)
-    if not spiffe_uris:
+    if len(spiffe_uris) != 1:
         return None
-    if not all(_spiffe_uri_matches_allowed(u, allowed_callers, trust_domain=trust_domain) for u in spiffe_uris):
+    if not _spiffe_uri_matches_allowed(spiffe_uris[0], allowed_callers, trust_domain=trust_domain):
         return None
     return spiffe_uris[0]
 
@@ -470,6 +536,9 @@ def verify_envoy_loopback_xfcc(
     raw_mesh = os.getenv("TRUST_ATTESTED_MESH", "").strip().lower()
     if raw_mesh in ("0", "false", "no") and raw_envoy not in ("1", "true", "yes"):
         return None
+    if _is_prod_like_env():
+        if raw_envoy not in ("1", "true", "yes") and raw_mesh not in ("1", "true", "yes"):
+            return None
 
     scope = getattr(request_or_scope, "scope", request_or_scope) or {}
     client = getattr(request_or_scope, "client", None)
@@ -483,13 +552,23 @@ def verify_envoy_loopback_xfcc(
 
     headers = getattr(request_or_scope, "headers", None)
     xfcc = ""
-    if headers is not None and hasattr(headers, "get"):
-        xfcc = headers.get("x-forwarded-client-cert", "") or ""
+    if headers is not None and hasattr(headers, "getlist"):
+        xfcc = ", ".join(
+            str(v or "").strip() for v in headers.getlist("x-forwarded-client-cert")
+        )
+    elif headers is not None and hasattr(headers, "get"):
+        xfcc = str(headers.get("x-forwarded-client-cert", "") or "").strip()
     else:
+        values: list[str] = []
         for k, v in scope.get("headers") or ():
-            if k.lower() == b"x-forwarded-client-cert":
-                xfcc = v.decode("latin-1")
-                break
+            try:
+                key_str = k.decode("latin-1") if isinstance(k, (bytes, bytearray)) else str(k)
+                if key_str.lower() == "x-forwarded-client-cert":
+                    val_str = v.decode("latin-1") if isinstance(v, (bytes, bytearray)) else str(v)
+                    values.append(val_str.strip())
+            except Exception:
+                continue
+        xfcc = ", ".join(values)
     return extract_verified_xfcc_spiffe_id(
         xfcc,
         allowed_callers=allowed_callers,
@@ -606,8 +685,8 @@ class DualAuthValidator:
                 reason="mTLS required but no valid SPIFFE identity found",
             )
 
-        # Validate caller if enabled — fail-closed on empty allowlist
-        if self.flags.caller_svid_validation:
+        # Validate caller — always fail closed on empty allowlist in prod-like envs
+        if self.flags.caller_svid_validation or _is_prod_like_env():
             if not self.allowed_callers:
                 logger.error(
                     "spiffe_empty_allowlist_fail_closed",
@@ -679,14 +758,21 @@ from pathlib import Path as _Path
 
 def _load_communication_rules() -> Dict[str, Set[str]]:
     """Load service communication rules from communication_rules.json."""
-    # Try multiple locations
-    repo_root = _Path(__file__).resolve().parent.parent.parent.parent.parent
+    here = _Path(__file__).resolve()
     candidates = [
         _os.environ.get("COMMUNICATION_RULES_PATH", ""),
-        str(repo_root / "TRUST" / "communication_rules.json"),
-        str(repo_root / "INFRA" / "spire" / "communication_rules.json"),
-        "/opt/spire/communication_rules.json",
     ]
+    for parent in here.parents:
+        trust_rules = parent / "TRUST" / "communication_rules.json"
+        if trust_rules.is_file():
+            candidates.append(str(trust_rules))
+            break
+    for parent in here.parents:
+        infra_rules = parent / "INFRA" / "spire" / "communication_rules.json"
+        if infra_rules.is_file():
+            candidates.append(str(infra_rules))
+            break
+    candidates.append("/opt/spire/communication_rules.json")
     
     rules_file = None
     for candidate in candidates:

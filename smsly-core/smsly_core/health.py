@@ -49,8 +49,8 @@ async def check_database(engine) -> ComponentHealth:
         latency = (time.time() - start) * 1000
         return ComponentHealth(status="connected", latency_ms=round(latency, 2))
     except Exception as e:
-        logger.error("Database health check failed", error=str(e))
-        return ComponentHealth(status="error", error=str(e))
+        logger.error("Database health check failed", error_type=type(e).__name__)
+        return ComponentHealth(status="error", error="Internal server error")
 
 
 async def check_redis(redis_client) -> ComponentHealth:
@@ -61,8 +61,8 @@ async def check_redis(redis_client) -> ComponentHealth:
         latency = (time.time() - start) * 1000
         return ComponentHealth(status="connected", latency_ms=round(latency, 2))
     except Exception as e:
-        logger.error("Redis health check failed", error=str(e))
-        return ComponentHealth(status="error", error=str(e))
+        logger.error("Redis health check failed", error_type=type(e).__name__)
+        return ComponentHealth(status="error", error="Internal server error")
 
 
 async def check_rabbitmq(rabbitmq_client) -> ComponentHealth:
@@ -78,8 +78,8 @@ async def check_rabbitmq(rabbitmq_client) -> ComponentHealth:
             return ComponentHealth(status="connected", latency_ms=round(latency, 2))
         return ComponentHealth(status="disconnected")
     except Exception as e:
-        logger.error("RabbitMQ health check failed", error=str(e))
-        return ComponentHealth(status="error", error=str(e))
+        logger.error("RabbitMQ health check failed", error_type=type(e).__name__)
+        return ComponentHealth(status="error", error="Internal server error")
 
 
 def create_health_router(
@@ -141,7 +141,8 @@ def create_health_router(
                 try:
                     components[name] = await check_fn()
                 except Exception as e:
-                    components[name] = ComponentHealth(status="error", error=str(e))
+                    logger.error("Custom health check failed", error_type=type(e).__name__, check_name=name)
+                    components[name] = ComponentHealth(status="error", error="Internal server error")
         
         return HealthResponse(
             status=overall_status,

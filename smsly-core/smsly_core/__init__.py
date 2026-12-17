@@ -211,7 +211,7 @@ from smsly_core.inter_service_metrics import (
 )
 
 # Direct Access Protection (NEW)
-from smsly_core.direct_access import (
+from smsly_core.direct_access_protection import (
     DirectAccessProtectionMiddleware,
     is_gateway_ip,
     is_internal_ip,

@@ -38,6 +38,7 @@ Security notes:
 
 from __future__ import annotations
 
+import ipaddress
 import logging
 import os
 import socket
@@ -66,6 +67,38 @@ _resolve_cache: dict = {"at": 0.0, "env": None, "files": None}
 
 SVID_DIR = Path(os.getenv("SPIFFE_SVID_DIR", "/opt/spire/svids"))
 WORKLOAD_API_SOCKET = os.getenv("SPIFFE_ENDPOINT_SOCKET", "/opt/spire/run/agent.sock")
+
+_DEV_ENVS = frozenset({"test", "testing", "dev", "development", "local"})
+
+
+def _is_prod_like_env() -> bool:
+    """Canonical prod-like classification: unset/empty/unknown/prod -> True."""
+    env = ""
+    for key in ("ENVIRONMENT", "RATE_LIMIT_ENVIRONMENT", "ENV", "APP_ENV"):
+        val = (os.getenv(key) or "").strip().lower()
+        if val:
+            env = val
+            break
+    return env not in _DEV_ENVS
+
+
+def _is_strict_mtls_mode() -> bool:
+    """Strict mTLS mode is enabled by default; explicit falsy env value opts out."""
+    val = (os.getenv("SPIFFE_MTLS_STRICT_MODE") or "").strip().lower()
+    if val in ("0", "false", "no", "off"):
+        return False
+    return True
+
+
+def _is_direct_mtls_port_url(url: str) -> bool:
+    """True when `url` explicitly targets the direct mTLS listener port (:8443)."""
+    try:
+        from urllib.parse import urlparse
+
+        parsed = urlparse(url)
+        return parsed.port == MESH_MTLS_PORT
+    except Exception:
+        return f":{MESH_MTLS_PORT}" in url
 
 _TLS_CIPHERS = (
     "TLS_AES_256_GCM_SHA384:"
@@ -173,28 +206,44 @@ def _resolve_svid_files() -> Optional[tuple[Path, Path, Path]]:
                 return triple
             existing.append(triple)
 
-    return existing[0] if existing else None
+    if existing:
+        if _is_prod_like_env():
+            logger.error(
+                "spiffe_svid_expired_fail_closed path=%s",
+                existing[0][0],
+            )
+            return None
+        logger.warning(
+            "spiffe_svid_expired_dev_fallback path=%s",
+            existing[0][0],
+        )
+        return existing[0]
+    return None
 
 
 def _svid_files_present() -> bool:
     return _resolve_svid_files() is not None
 
 
-def _load_from_files() -> ssl.SSLContext:
+def _load_from_files(server_side: bool = False) -> ssl.SSLContext:
     resolved = _resolve_svid_files()
     if resolved is None:
         raise FileNotFoundError(
-            f"SVID files missing in {SVID_DIR} (need cert.pem/key.pem/bundle.pem or svid.0.pem/svid.0.key/bundle.0.pem)"
+            f"Valid (non-expired) SVID files missing in {SVID_DIR} "
+            "(need cert.pem/key.pem/bundle.pem or svid.0.pem/svid.0.key/bundle.0.pem)"
         )
     cert, key, bundle = resolved
+    if not _is_cert_valid_now(cert) and _is_prod_like_env():
+        raise ssl.SSLError(f"SVID certificate is expired or not yet valid: {cert}")
     return _build_context(
         certfile=str(cert),
         keyfile=str(key),
         cafile=str(bundle),
+        server_side=server_side,
     )
 
 
-def _load_from_workload_api() -> ssl.SSLContext:
+def _load_from_workload_api(server_side: bool = False) -> ssl.SSLContext:
     """Load via the spire python helper when available."""
     try:
         from spire.helpers.tls_context import create_mtls_context  # type: ignore
@@ -203,41 +252,40 @@ def _load_from_workload_api() -> ssl.SSLContext:
             "spire helper package not installed; set SPIFFE_SVID_DIR to the "
             "agent-written SVID directory instead"
         )
-    return create_mtls_context(mode="client")
+    return create_mtls_context(mode="server" if server_side else "client")
 
 
-def _build_context(certfile: str, keyfile: str, cafile: str) -> ssl.SSLContext:
-    ctx = ssl.SSLContext(ssl.PROTOCOL_TLS_CLIENT)
+def _build_context(
+    certfile: str,
+    keyfile: str,
+    cafile: str,
+    server_side: bool = False,
+) -> ssl.SSLContext:
+    protocol = ssl.PROTOCOL_TLS_SERVER if server_side else ssl.PROTOCOL_TLS_CLIENT
+    ctx = ssl.SSLContext(protocol)
     ctx.load_cert_chain(certfile=certfile, keyfile=keyfile)
     ctx.load_verify_locations(cafile=cafile)
     ctx.verify_mode = ssl.CERT_REQUIRED
-    ctx.check_hostname = False  # SPIFFE URI SANs, not DNS — app-layer allowlist validates identity
+    if not server_side:
+        ctx.check_hostname = False  # SPIFFE URI SANs, not DNS — app-layer allowlist validates identity
     ctx.minimum_version = ssl.TLSVersion.TLSv1_3
     return ctx
 
 
-def _load_svid_context() -> ssl.SSLContext:
+def _load_svid_context(server_side: bool = False) -> ssl.SSLContext:
     if _svid_files_present():
-        return _load_from_files()
-    return _load_from_workload_api()
+        return _load_from_files(server_side=server_side)
+    return _load_from_workload_api(server_side=server_side)
 
 
 def create_client_ssl_context() -> ssl.SSLContext:
     """Outbound mTLS context (presents own SVID, verifies peer against bundle)."""
-    return _load_svid_context()
+    return _load_svid_context(server_side=False)
 
 
 def create_server_ssl_context() -> ssl.SSLContext:
-    """Inbound mTLS context for the :8443 direct-mTLS listener.
-
-    PROTOCOL_TLS_CLIENT is used deliberately: TLS 1.3 contexts are
-    functionally symmetric for this use (both load cert chains, set
-    CERT_REQUIRED, and pin the same cipher policy). The explicit
-    purpose is documented here because PROTOCOL_TLS_SERVER provides no
-    additional guarantees under these settings.
-    """
-    ctx = _load_svid_context()
-    return ctx
+    """Inbound mTLS context for the :8443 direct-mTLS listener (PROTOCOL_TLS_SERVER)."""
+    return _load_svid_context(server_side=True)
 
 
 def create_mtls_httpx_client(**kwargs: Any):
@@ -289,14 +337,26 @@ def _resolve_spiffe_bundle_file() -> Optional[Path]:
     return None
 
 
-def create_mesh_client_context(ca_bundle: Optional[str] = None) -> ssl.SSLContext:
-    """Outbound context for :80 Envoy/Traefik mesh calls.
+def create_mesh_client_context(
+    ca_bundle: Optional[str] = None,
+    use_spiffe_bundle: bool = True,
+) -> ssl.SSLContext:
+    """Outbound context for :80 Envoy/Traefik mesh or public HTTPS calls.
 
-    When a SPIFFE CA bundle (or explicit `ca_bundle`) is present, trust it
-    for Envoy/internal mesh TLS verification; otherwise fall back to system
-    roots (ACME). Hostname checks stay disabled because internal service
-    DNS names use SPIFFE URI SANs or edge vhosts.
+    When ``use_spiffe_bundle=False`` (public HTTPS URLs), loads system CA roots
+    ONLY and preserves ``check_hostname=True`` + TLSv1_3 minimum.
+    When ``use_spiffe_bundle=True`` and a SPIFFE CA bundle (or explicit
+    ``ca_bundle``) is present, trusts it for Envoy/internal mesh TLS
+    verification with ``check_hostname=False`` (SPIFFE SVIDs use URI SANs,
+    not DNS hostnames). When falling back to system CA roots,
+    ``check_hostname`` stays True.
     """
+    if not use_spiffe_bundle:
+        ctx = ssl.create_default_context()
+        ctx.check_hostname = True
+        ctx.minimum_version = ssl.TLSVersion.TLSv1_3
+        return ctx
+
     bundle = ca_bundle
     if not bundle:
         found = _resolve_spiffe_bundle_file()
@@ -304,31 +364,43 @@ def create_mesh_client_context(ca_bundle: Optional[str] = None) -> ssl.SSLContex
             bundle = str(found)
     if bundle:
         ctx = ssl.create_default_context(cafile=bundle)
+        ctx.check_hostname = False
     else:
         ctx = ssl.create_default_context()
-    ctx.check_hostname = False
+        ctx.check_hostname = True
+    ctx.minimum_version = ssl.TLSVersion.TLSv1_3
     return ctx
 
 
 def _is_internal_mtls_url(url: str) -> bool:
-    """True if `url` targets an internal SPIFFE mTLS listener, not a public ACME edge.
+    """True if `url` targets an internal SPIFFE mTLS host, not a public ACME edge.
 
-    Internal listeners are identified by the mesh ports (:8443 mTLS, :8080
-    per-service mTLS) or by a bare/single-label service host. Public edge
-    hostnames (e.g. https://smsly-email-741c3b.trulay.site) keep the
-    system-CA mesh context.
+    Internal hosts must be localhost, a private/loopback/link-local IP, an
+    internal mesh suffix (.internal, .local, .svc, .cluster.local), or a
+    single-label Docker service name. External public hostnames (even on
+    :8080 or :8443) return False so system-CA + hostname checks remain enforced.
     """
-    if f":{MESH_MTLS_PORT}" in url or ":8080" in url:
-        return True
     try:
         from urllib.parse import urlparse
-        host = (urlparse(url).hostname or "").lower()
+
+        parsed = urlparse(url)
+        host = (parsed.hostname or "").strip().lower().rstrip(".")
         if not host:
             return False
-        if "." not in host or host.endswith((".internal", ".local", ".svc", ".cluster.local")):
+        if host in ("localhost", "127.0.0.1", "::1"):
+            return True
+        try:
+            ip = ipaddress.ip_address(host)
+        except ValueError:
+            ip = None
+        if ip is not None:
+            return ip.is_private or ip.is_loopback or ip.is_link_local
+        if host.endswith((".internal", ".local", ".svc", ".cluster.local")):
+            return True
+        if "." not in host and ":" not in host:
             return True
     except Exception:
-        pass
+        return False
     return False
 
 
@@ -337,26 +409,49 @@ def verify_for_url(url: str, prefer_mtls: bool = True):
 
     - http://...                    -> False (plain mesh, no TLS)
     - internal https://...          -> SVID client context (direct mTLS);
-                                       falls back to mesh context with a
-                                       warning when SVIDs are unavailable
-    - public https://...            -> mesh context (system CA, no hostname
-                                       check) — Traefik/Caddy edge termination
-
-    Never raises: worst case returns True (standard verification), matching
-    httpx's default.
+                                       raises RuntimeError in prod-like envs on
+                                       direct :8443 URLs by default (unless
+                                       SPIFFE_MTLS_STRICT_MODE=false) instead of
+                                       silently downgrading; otherwise falls back
+                                       to internal mesh context
+    - public https://...            -> system-CA context with hostname check
+                                       preserved and TLSv1_3 minimum
+                                       (use_spiffe_bundle=False)
     """
+    if not url.startswith("https://"):
+        return False
+
+    is_internal = _is_internal_mtls_url(url)
+    strict_direct_mtls = (
+        prefer_mtls
+        and _is_direct_mtls_port_url(url)
+        and _is_prod_like_env()
+        and _is_strict_mtls_mode()
+    )
     try:
-        if not url.startswith("https://"):
-            return False
-        if prefer_mtls and _is_internal_mtls_url(url):
+        if prefer_mtls and is_internal:
             try:
                 return create_client_ssl_context()
             except Exception as e:
+                if strict_direct_mtls:
+                    logger.error("mtls_strict_port_fail_closed url=%s error=%s", url, e)
+                    raise RuntimeError(
+                        f"Strict SPIFFE mTLS required for {url}, but client SVID context failed: {e}"
+                    ) from e
                 logger.warning(
                     "mtls_unavailable_mesh_verify error=%s", e,
                 )
-        return create_mesh_client_context()
+        if is_internal:
+            return create_mesh_client_context(use_spiffe_bundle=True)
+        return create_mesh_client_context(use_spiffe_bundle=False)
+    except RuntimeError:
+        if strict_direct_mtls:
+            raise
+        logger.warning("mesh_verify_fallback_standard error=runtime_error")
+        return True
     except Exception as e:
+        if strict_direct_mtls:
+            raise
         logger.warning("mesh_verify_fallback_standard error=%s", e)
         return True
 

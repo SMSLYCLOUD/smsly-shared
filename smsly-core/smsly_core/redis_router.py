@@ -34,6 +34,16 @@ from smsly_core.residency import (
 logger = structlog.get_logger(__name__)
 
 
+def _is_prod_like() -> bool:
+    # Frozen: unset/empty or UNKNOWN env (e.g. "live") is prod-like; only an
+    # explicit dev/test env name opts out.
+    for _k in ("ENVIRONMENT", "ENV", "APP_ENV"):
+        _v = os.getenv(_k, "").strip().lower()
+        if _v:
+            return _v not in {"test", "testing", "dev", "development", "local"}
+    return True
+
+
 def _discover_redis_url(region: str, env_prefix: str = "") -> Optional[str]:
     pfx = f"{env_prefix.strip('_').upper()}_" if env_prefix else ""
     norm = normalize_data_region(region)
@@ -146,8 +156,8 @@ class RegionalRedisRouter:
                 return target
 
         strict_eu = self._strict_eu_override if self._strict_eu_override is not None else is_eu_residency_strict()
-        is_strict = (target == REGION_EU and strict_eu) or (target != REGION_EU and is_region_strict(target))
-        if is_strict:
+        is_strict = _is_prod_like() or (target == REGION_EU and strict_eu) or (target != REGION_EU and is_region_strict(target))
+        if target != REGION_DEFAULT and is_strict:
             suffix = region_env_suffix(target)
             raise DataResidencyError(
                 f"Regional Redis store (REDIS_URL_{suffix}) is required under strict residency enforcement.",

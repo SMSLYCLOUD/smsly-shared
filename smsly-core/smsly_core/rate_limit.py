@@ -155,16 +155,24 @@ class RedisRateLimiter:
         self.redis = redis_client
         self.rate = rate
         self.window = window
-        if fail_closed is None:
-            env = _os.getenv("ENVIRONMENT", "development").strip().lower()
+        _env = ""
+        for _k in ("ENVIRONMENT", "ENV", "APP_ENV"):
+            _v = _os.getenv(_k, "").strip().lower()
+            if _v:
+                _env = _v
+                break
+        _prod_like = _env not in ("test", "testing", "dev", "development", "local")
+        if _prod_like:
+            fail_closed = True
+        elif fail_closed is None:
             env_flag = _os.getenv("RATE_LIMIT_FAIL_CLOSED", "").strip().lower()
             if env_flag in ("1", "true", "yes"):
                 fail_closed = True
             elif env_flag in ("0", "false", "no"):
                 fail_closed = False
             else:
-                fail_closed = env in ("production", "staging", "prod")
-        self.fail_closed = fail_closed
+                fail_closed = False
+        self.fail_closed = bool(fail_closed)
         self._script_sha: Optional[str] = None
     
     async def _ensure_script(self) -> str:
@@ -223,9 +231,18 @@ class RedisRateLimiter:
                 reset_at=int(time.time()) + self.window,
             )
     
-    def get_key(self, service: str, api_key_id: str) -> str:
-        """Generate a rate limit key for an API key."""
-        return f"ratelimit:{service}:{api_key_id}"
+    def get_key(self, service: str, api_key_id: str, tenant_id=None, account_id=None, organization_id=None) -> str:
+        """Generate a rate limit key for an API key, prefixed by tenant/account/org when available."""
+        def _seg(v):
+            return str(v).strip().replace(":", "_") if v is not None and str(v).strip() else None
+        parts = ["ratelimit"]
+        for _v in (tenant_id, account_id, organization_id):
+            _s = _seg(_v)
+            if _s:
+                parts.append(_s)
+        parts.append(str(service).strip().replace(":", "_"))
+        parts.append(str(api_key_id).strip().replace(":", "_"))
+        return ":".join(parts)
 
 
 class SlidingWindowLimiter:

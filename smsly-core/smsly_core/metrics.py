@@ -4,6 +4,7 @@ Prometheus Metrics
 Common metrics for SMSLY microservices.
 """
 
+import math
 from typing import Dict, Optional
 from dataclasses import dataclass
 from time import time
@@ -81,12 +82,22 @@ class SimpleMetrics:
             "p99": self._percentile(sorted_values, 99),
         }
     
-    def _percentile(self, sorted_values: list, percentile: int) -> float:
-        """Calculate percentile from sorted values."""
+    def _percentile(self, sorted_values: list, percentile: float) -> float:
+        """Calculate exact nearest-rank percentile (0..100 scale) on sorted values."""
+        if isinstance(percentile, bool) or not math.isfinite(float(percentile)):
+            raise ValueError("percentile must be finite")
         if not sorted_values:
-            return 0
-        idx = int(len(sorted_values) * percentile / 100)
-        return sorted_values[min(idx, len(sorted_values) - 1)]
+            return 0.0
+        n = len(sorted_values)
+        if percentile <= 0:
+            return float(sorted_values[0])
+        if percentile >= 100:
+            return float(sorted_values[-1])
+        if isinstance(percentile, int):
+            idx = (percentile * n + 99) // 100 - 1
+        else:
+            idx = math.ceil((float(percentile) / 100.0) * n - 1e-12) - 1
+        return float(sorted_values[max(0, min(n - 1, idx))])
     
     def export_prometheus(self) -> str:
         """Export metrics in Prometheus text format."""
@@ -110,11 +121,25 @@ class SimpleMetrics:
             lines.append(f'{name}{full_labels} {value}')
         
         # Histograms (simplified as summary)
-        for key in self._histograms:
-            stats = self.get_histogram_stats(key.split('{')[0])
-            name = key.split('{')[0]
-            lines.append(f'{name}_count{{{base_labels}}} {stats["count"]}')
-            lines.append(f'{name}_sum{{{base_labels}}} {stats["sum"]}')
+        for key, values in self._histograms.items():
+            name = key.split('{', 1)[0]
+            extra_raw = key[len(name) + 1:-1] if '{' in key and key.endswith('}') else ''
+            if extra_raw:
+                formatted_extra = []
+                for pair in extra_raw.split(','):
+                    if '=' in pair:
+                        k, v = pair.split('=', 1)
+                        escaped = v.replace('\\', '\\\\').replace('"', '\\"').replace('\n', '\\n')
+                        formatted_extra.append(f'{k}="{escaped}"')
+                    elif pair:
+                        formatted_extra.append(pair)
+                all_labels = f'{base_labels},{",".join(formatted_extra)}' if formatted_extra else base_labels
+            else:
+                all_labels = base_labels
+            count = len(values)
+            total = sum(values)
+            lines.append(f'{name}_count{{{all_labels}}} {count}')
+            lines.append(f'{name}_sum{{{all_labels}}} {total}')
         
         return '\n'.join(lines)
 

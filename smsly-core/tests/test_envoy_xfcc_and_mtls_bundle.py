@@ -73,7 +73,8 @@ def test_resolve_spiffe_bundle_and_create_mesh_client_context(tmp_path, monkeypa
     captured.clear()
     ctx_default = mtls.create_mesh_client_context()
     assert captured["cafile"] is None
-    assert ctx_default.check_hostname is False
+    # System-CA fallback keeps DNS hostname verification enabled
+    assert ctx_default.check_hostname is True
 
 
 def test_extract_verified_xfcc_spiffe_id_validation():
@@ -108,7 +109,8 @@ def test_extract_verified_xfcc_spiffe_id_validation():
 
 
 def test_verify_envoy_loopback_xfcc_peer_and_opt_out(monkeypatch):
-    monkeypatch.delenv("TRUST_ENVOY_XFCC", raising=False)
+    # Prod-like env (no ENVIRONMENT/APP_ENV/ENV) requires the explicit opt-in.
+    monkeypatch.setenv("TRUST_ENVOY_XFCC", "true")
     monkeypatch.delenv("TRUST_ATTESTED_MESH", raising=False)
     assert is_loopback_peer("127.0.0.1") is True
     assert is_loopback_peer("::1") is True
@@ -145,6 +147,12 @@ def test_auth_middleware_and_direct_access_accept_envoy_loopback_xfcc(monkeypatc
     monkeypatch.setenv("TRUST_ATTESTED_MESH", "false")
     monkeypatch.setenv("TRUST_ENVOY_XFCC", "true")
     monkeypatch.setenv("GATEWAY_IPS", "10.0.0.99")
+    # Mirror TRUST/communication_rules.json ("*") before middleware instances build,
+    # because AuthMiddleware captures allowed_callers at construction time.
+    monkeypatch.setattr(
+        "smsly_core.auth_middleware.get_allowed_callers",
+        lambda service_name: {"*"},
+    )
 
     async def _handler(request: Request):
         return JSONResponse(
@@ -157,12 +165,8 @@ def test_auth_middleware_and_direct_access_accept_envoy_loopback_xfcc(monkeypatc
 
     inner = Starlette(routes=[Route("/v1/audit/events", _handler, methods=["POST"])])
     inner.add_middleware(AuthMiddleware, service_name="smsly-audit-log-service")
-    # Ensure non-empty allowed_callers mirrors TRUST/communication_rules.json ("*")
-    for mw in inner.user_middleware:
-        pass
     app = DirectAccessProtectionMiddleware(inner, max_warnings=0)
 
-    # Walk middleware stack to inject explicit test allowlist on built AuthMiddleware instance
     async def _run(scope: dict):
         statuses = []
         bodies = []
@@ -175,13 +179,6 @@ def test_auth_middleware_and_direct_access_accept_envoy_loopback_xfcc(monkeypatc
                 statuses.append(msg["status"])
             elif msg["type"] == "http.response.body":
                 bodies.append(msg.get("body", b""))
-
-        # Ensure built AuthMiddleware has validator allowlist set when rules file isn't mounted
-        cur = app
-        while hasattr(cur, "app"):
-            if isinstance(cur, AuthMiddleware) and cur._spiffe_validator is not None:
-                cur._spiffe_validator.allowed_callers = {"*"}
-            cur = cur.app
 
         await app(scope, _receive, _send)
         return statuses[0], b"".join(bodies)
@@ -234,6 +231,11 @@ def test_envoy_xfcc_suppresses_no_spiffe_id_warning_and_negative_blacklist_cache
     monkeypatch.setenv("TRUST_ATTESTED_MESH", "false")
     monkeypatch.setenv("TRUST_ENVOY_XFCC", "true")
     monkeypatch.setenv("GATEWAY_IPS", "10.0.0.99")
+    # Non-empty allowlist must exist before AuthMiddleware instances are built.
+    monkeypatch.setattr(
+        "smsly_core.auth_middleware.get_allowed_callers",
+        lambda service_name: {"*"},
+    )
 
     async def _handler(request: Request):
         return JSONResponse({"ok": True})
@@ -295,3 +297,257 @@ def test_envoy_xfcc_suppresses_no_spiffe_id_warning_and_negative_blacklist_cache
         assert await app._is_blacklisted_async("198.51.100.44") is True
 
     asyncio.run(_run())
+
+
+def test_attested_mesh_bare_vs_crypto_matrix(monkeypatch):
+    import hashlib
+    import hmac as _hmac
+    import time as _time
+
+    _SECRET_ENVS = (
+        "GATEWAY_ATTESTATION_SECRET",
+        "TRUST_ATTESTED_MESH_SECRET",
+        "INTERNAL_API_SECRET",
+        "GATEWAY_SIGNING_SECRET",
+        "SERVICE_SECRET",
+    )
+    peer = "10.0.0.99"
+    path = "/v1/audit/events"
+    method = "POST"
+    key_id = "key1"
+    secret = "test-attestation-secret"
+
+    def _headers(**extra):
+        return Request(
+            _make_scope(
+                path=path,
+                client=(peer, 50000),
+                headers={"x-trulay-validated": "true", **extra},
+            )
+        ).headers
+
+    def _clear_secrets():
+        for _k in _SECRET_ENVS:
+            monkeypatch.delenv(_k, raising=False)
+
+    monkeypatch.setenv("TRUST_ATTESTED_MESH", "true")
+    monkeypatch.setenv("GATEWAY_IPS", peer)
+    monkeypatch.delenv("GATEWAY_ALLOWED_IPS", raising=False)
+
+    # Prod-like bare (validated+pinned, no sig) rejected; no secret configured.
+    _clear_secrets()
+    monkeypatch.setenv("ENVIRONMENT", "production")
+    assert (
+        AuthMiddleware._verify_attested_mesh_headers(
+            _headers(), peer, method=method, path=path
+        )
+        is False
+    )
+
+    # Unset env (prod-like) bare rejected.
+    monkeypatch.delenv("ENVIRONMENT", raising=False)
+    assert (
+        AuthMiddleware._verify_attested_mesh_headers(
+            _headers(), peer, method=method, path=path
+        )
+        is False
+    )
+
+    # Secret-configured bare rejected even in explicit test env.
+    monkeypatch.setenv("ENVIRONMENT", "test")
+    monkeypatch.setenv("GATEWAY_ATTESTATION_SECRET", secret)
+    assert (
+        AuthMiddleware._verify_attested_mesh_headers(
+            _headers(), peer, method=method, path=path
+        )
+        is False
+    )
+
+    # Signed valid passes in production.
+    monkeypatch.setenv("ENVIRONMENT", "production")
+    ts_raw = str(int(_time.time()))
+    canonical = "\n".join([method.upper(), path, key_id, "true", ts_raw])
+    sig = _hmac.new(secret.encode(), canonical.encode(), hashlib.sha256).hexdigest()
+    signed = _headers(
+        **{
+            "x-trulay-attestation": sig,
+            "x-trulay-attestation-timestamp": ts_raw,
+            "x-trulay-key-id": key_id,
+        }
+    )
+    assert (
+        AuthMiddleware._verify_attested_mesh_headers(
+            signed, peer, method=method, path=path
+        )
+        is True
+    )
+
+    # DAP delegation (path, method=...) agrees with canonical result.
+    dap = DirectAccessProtectionMiddleware(Starlette(routes=[]), max_warnings=0)
+    assert dap._verify_attested_mesh_headers(signed, peer, path, method=method) is True
+    assert dap._verify_attested_mesh_headers(_headers(), peer, path, method=method) is False
+
+    # Explicit test env, no secret configured: bare may pass (compat fallback).
+    _clear_secrets()
+    monkeypatch.setenv("ENVIRONMENT", "test")
+    assert (
+        AuthMiddleware._verify_attested_mesh_headers(
+            _headers(), peer, method=method, path=path
+        )
+        is True
+    )
+
+
+def test_verify_envoy_loopback_xfcc_rejects_duplicate_headers(monkeypatch):
+    monkeypatch.setenv("ENVIRONMENT", "production")
+    monkeypatch.setenv("TRUST_ENVOY_XFCC", "true")
+    monkeypatch.delenv("TRUST_ATTESTED_MESH", raising=False)
+
+    allowed = {
+        "spiffe://trulay.co/service/smsly-security-gateway",
+        "spiffe://trulay.co/service/attacker",
+    }
+
+    dup_scope = _make_scope(client=("127.0.0.1", 52000), headers={})
+    dup_scope["headers"] = [
+        (b"x-forwarded-client-cert", b"URI=spiffe://trulay.co/service/smsly-security-gateway"),
+        (b"x-forwarded-client-cert", b"URI=spiffe://trulay.co/service/attacker"),
+    ]
+    assert verify_envoy_loopback_xfcc(dup_scope, allowed_callers=allowed) is None
+    assert verify_envoy_loopback_xfcc(Request(dup_scope), allowed_callers=allowed) is None
+
+    dup_empty_second = _make_scope(client=("127.0.0.1", 52001), headers={})
+    dup_empty_second["headers"] = [
+        (b"x-forwarded-client-cert", b"URI=spiffe://trulay.co/service/smsly-security-gateway"),
+        (b"x-forwarded-client-cert", b""),
+    ]
+    assert verify_envoy_loopback_xfcc(dup_empty_second, allowed_callers=allowed) is None
+    assert verify_envoy_loopback_xfcc(Request(dup_empty_second), allowed_callers=allowed) is None
+
+    single_scope = _make_scope(
+        client=("127.0.0.1", 52002),
+        headers={"x-forwarded-client-cert": "URI=spiffe://trulay.co/service/smsly-security-gateway"},
+    )
+    assert (
+        verify_envoy_loopback_xfcc(single_scope, allowed_callers=allowed)
+        == "spiffe://trulay.co/service/smsly-security-gateway"
+    )
+    assert (
+        verify_envoy_loopback_xfcc(Request(single_scope), allowed_callers=allowed)
+        == "spiffe://trulay.co/service/smsly-security-gateway"
+    )
+
+
+def test_direct_access_protection_resolves_and_enforces_xfcc_allowed_callers(monkeypatch, tmp_path):
+    import smsly_core.direct_access_protection as dap
+
+    monkeypatch.setattr(dap, "WHITELIST_LOOPBACK", False)
+    monkeypatch.setattr(dap, "WHITELIST_NETS", [])
+    monkeypatch.setattr(dap, "GATEWAY_IPS", {"10.0.0.99"})
+    monkeypatch.setenv("TRUST_ATTESTED_MESH", "false")
+    monkeypatch.setenv("TRUST_ENVOY_XFCC", "true")
+    monkeypatch.delenv("ENVOY_XFCC_ALLOWED_CALLERS", raising=False)
+    monkeypatch.delenv("COMMUNICATION_RULES_PATH", raising=False)
+    monkeypatch.delenv("SERVICE_NAME", raising=False)
+
+    async def _inner_app(scope, receive, send):
+        resp = JSONResponse({"ok": True})
+        await resp(scope, receive, send)
+
+    async def _call_asgi(mw: DirectAccessProtectionMiddleware, scope: dict) -> int:
+        statuses: list[int] = []
+
+        async def _recv():
+            return {"type": "http.request", "body": b"", "more_body": False}
+
+        async def _send(msg):
+            if msg["type"] == "http.response.start":
+                statuses.append(msg["status"])
+
+        await mw(scope, _recv, _send)
+        return statuses[0]
+
+    async def _call_dispatch(mw: DirectAccessProtectionMiddleware, scope: dict) -> int:
+        async def _recv():
+            return {"type": "http.request", "body": b"", "more_body": False}
+
+        async def _next(_req: Request):
+            return JSONResponse({"ok": True})
+
+        resp = await mw.dispatch(Request(scope, _recv), _next)
+        return resp.status_code
+
+    def _xfcc_scope(spiffe_id: str) -> dict:
+        return _make_scope(
+            client=("127.0.0.1", 53000),
+            headers={"x-forwarded-client-cert": f"URI={spiffe_id}"},
+        )
+
+    async def _exercise():
+        # 1. Explicit allowed_callers on DirectAccessProtectionMiddleware (prod env)
+        monkeypatch.setenv("ENVIRONMENT", "production")
+        mw_explicit = DirectAccessProtectionMiddleware(
+            _inner_app,
+            max_warnings=0,
+            allowed_callers={"spiffe://trulay.co/service/explicit-caller"},
+        )
+        mw_explicit._redis = None
+        assert await _call_asgi(mw_explicit, _xfcc_scope("spiffe://trulay.co/service/explicit-caller")) == 200
+        assert await _call_dispatch(mw_explicit, _xfcc_scope("spiffe://trulay.co/service/explicit-caller")) == 200
+        assert await _call_asgi(mw_explicit, _xfcc_scope("spiffe://trulay.co/service/untrusted")) == 403
+        assert await _call_dispatch(mw_explicit, _xfcc_scope("spiffe://trulay.co/service/untrusted")) == 403
+
+        # Duplicate XFCC headers rejected through both __call__ and dispatch
+        dup_scope = _make_scope(client=("127.0.0.1", 53001), headers={})
+        dup_scope["headers"] = [
+            (b"x-forwarded-client-cert", b"URI=spiffe://trulay.co/service/explicit-caller"),
+            (b"x-forwarded-client-cert", b"URI=spiffe://trulay.co/service/untrusted"),
+        ]
+        assert await _call_asgi(mw_explicit, dup_scope) == 403
+        assert await _call_dispatch(mw_explicit, dup_scope) == 403
+
+        # 2. ENVOY_XFCC_ALLOWED_CALLERS CSV env var
+        monkeypatch.setenv(
+            "ENVOY_XFCC_ALLOWED_CALLERS",
+            "spiffe://trulay.co/service/envoy-a, spiffe://trulay.co/service/envoy-b",
+        )
+        mw_env = DirectAccessProtectionMiddleware(_inner_app, max_warnings=0)
+        mw_env._redis = None
+        assert await _call_asgi(mw_env, _xfcc_scope("spiffe://trulay.co/service/envoy-b")) == 200
+        assert await _call_dispatch(mw_env, _xfcc_scope("spiffe://trulay.co/service/envoy-b")) == 200
+        assert await _call_asgi(mw_env, _xfcc_scope("spiffe://trulay.co/service/untrusted")) == 403
+        assert await _call_dispatch(mw_env, _xfcc_scope("spiffe://trulay.co/service/untrusted")) == 403
+
+        # 3. communication_rules.json via service_name (both production and development!)
+        monkeypatch.delenv("ENVOY_XFCC_ALLOWED_CALLERS", raising=False)
+        rules_file = tmp_path / "communication_rules.json"
+        rules_file.write_text(
+            '{"rules": {"smsly-audit-log-service": {"allowed_callers": ["spiffe://{trust_domain}/service/smsly-security-gateway"]}}}',
+            encoding="utf-8",
+        )
+        monkeypatch.setenv("COMMUNICATION_RULES_PATH", str(rules_file))
+
+        mw_rules = DirectAccessProtectionMiddleware(
+            _inner_app,
+            service_name="smsly-audit-log-service",
+            max_warnings=0,
+        )
+        mw_rules._redis = None
+
+        for env_name in ("production", "development"):
+            monkeypatch.setenv("ENVIRONMENT", env_name)
+            assert await _call_asgi(mw_rules, _xfcc_scope("spiffe://trulay.co/service/smsly-security-gateway")) == 200
+            assert await _call_dispatch(mw_rules, _xfcc_scope("spiffe://trulay.co/service/smsly-security-gateway")) == 200
+            # Must NEVER bypass communication_rules.json with allowed_callers=None, even in development
+            assert await _call_asgi(mw_rules, _xfcc_scope("spiffe://trulay.co/service/attacker")) == 403
+            assert await _call_dispatch(mw_rules, _xfcc_scope("spiffe://trulay.co/service/attacker")) == 403
+
+        # Default communication_rules.json (without COMMUNICATION_RULES_PATH) also enforces service_name rules
+        monkeypatch.delenv("COMMUNICATION_RULES_PATH", raising=False)
+        monkeypatch.setenv("ENVIRONMENT", "development")
+        assert await _call_asgi(mw_rules, _xfcc_scope("spiffe://trulay.co/service/smsly-security-gateway")) == 200
+        assert await _call_dispatch(mw_rules, _xfcc_scope("spiffe://trulay.co/service/smsly-security-gateway")) == 200
+        assert await _call_asgi(mw_rules, _xfcc_scope("spiffe://trulay.co/service/attacker")) == 403
+        assert await _call_dispatch(mw_rules, _xfcc_scope("spiffe://trulay.co/service/attacker")) == 403
+
+    asyncio.run(_exercise())

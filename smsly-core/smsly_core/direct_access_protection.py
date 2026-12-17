@@ -24,7 +24,7 @@ import ipaddress
 import os
 import time
 from collections import OrderedDict
-from typing import Set
+from typing import Optional, Set
 from starlette.datastructures import Headers
 from starlette.requests import Request
 from starlette.responses import JSONResponse, Response
@@ -36,6 +36,19 @@ import hmac
 
 logger = structlog.get_logger(__name__)
 
+# Frozen Wave5A must match database.py:50-51
+_PROD_ENVS = {"production", "staging", "prod"}
+_DEV_ENVS = {"test", "testing", "dev", "development", "local"}
+
+
+def _is_test_bypass_env() -> bool:
+    env = os.getenv("ENVIRONMENT", "").strip().lower()
+    if env in {"test", "testing"}:
+        return True
+    return env in _DEV_ENVS and os.getenv("TESTING", "").strip().lower() in {"1", "true"}
+
+
+from smsly_core.auth_middleware import AuthMiddleware  # noqa: E402
 
 # Configuration
 GATEWAY_IPS = set(os.getenv("GATEWAY_IPS", "").split(",")) if os.getenv("GATEWAY_IPS") else set()
@@ -154,8 +167,8 @@ def is_gateway_ip(ip: str) -> bool:
     # Do NOT fall back to trusting all internal IPs when GATEWAY_IPS is unset.
     # Production must explicitly configure GATEWAY_IPS.
     if not GATEWAY_IPS:
-        environment = os.getenv("ENVIRONMENT", "development")
-        if environment in ("production", "staging", "prod"):
+        environment = os.getenv("ENVIRONMENT", "").strip().lower()
+        if environment not in _DEV_ENVS:
             return False
         if is_internal_ip(ip):
             return True
@@ -194,13 +207,15 @@ class DirectAccessProtectionMiddleware:
         blacklist_hours: int = None,
         redis_url: str = None,
         excluded_paths: Set[str] = None,
+        allowed_callers: Optional[Set[str]] = None,
     ):
         self.app = app
-        self.service_name = service_name or SERVICE_NAME
+        self.service_name = service_name or os.getenv("SERVICE_NAME") or SERVICE_NAME
         self.gateway_url = gateway_url or GATEWAY_URL
         self.max_warnings = max_warnings if max_warnings is not None else MAX_WARNINGS
         self.blacklist_hours = blacklist_hours if blacklist_hours is not None else BLACKLIST_DURATION_HOURS
         self.excluded_paths = excluded_paths or {"/health", "/ready", "/metrics"}
+        self.allowed_callers = set(allowed_callers) if allowed_callers is not None else None
         self._neg_blacklist_cache: OrderedDict[str, float] = OrderedDict()
 
         # Initialize Redis for distributed tracking
@@ -413,53 +428,71 @@ class DirectAccessProtectionMiddleware:
         )
 
     def _verify_attested_mesh_headers(
-        self, headers: Headers, client_ip: str, path: str
+        self, headers: Headers, client_ip: str, path: str, method: str = ""
     ) -> bool:
         """Accept gateway-attested mesh traffic (explicit opt-in only)."""
-        if os.getenv("TRUST_ATTESTED_MESH", "false").strip().lower() not in (
-            "1", "true", "yes",
-        ):
-            return False
-        raw = (
-            headers.get("x-trulay-validated")
-            or headers.get("x-smsly-validated", "")
-            or ""
+        return AuthMiddleware._verify_attested_mesh_headers(
+            headers, client_ip, method, path
         )
-        if not any(p.strip().lower() == "true" for p in raw.split(",")):
-            return False
-        import ipaddress as _ip
-        exact = {
-            p.strip() for p in os.getenv("GATEWAY_IPS", "").split(",") if p.strip()
-        }
-        if client_ip and client_ip in exact:
-            pinned = True
-        else:
-            pinned = False
-            try:
-                addr = _ip.ip_address(client_ip)
-            except ValueError:
-                return False
-            for cidr in (
-                p.strip() for p in os.getenv("GATEWAY_ALLOWED_IPS", "").split(",")
-                if p.strip()
-            ):
-                try:
-                    if addr in _ip.ip_network(cidr, strict=False):
-                        pinned = True
-                        break
-                except ValueError:
-                    continue
-        if not pinned:
-            logger.debug("attested_mesh_unpinned", ip=client_ip)
-            return False
-        logger.debug("attested_mesh_passed", ip=client_ip, path=path)
-        return True
 
     def _verify_attested_mesh(self, request: Request, client_ip: str) -> bool:
         """Accept gateway-attested mesh traffic (explicit opt-in only)."""
         return self._verify_attested_mesh_headers(
-            request.headers, client_ip, request.url.path
+            request.headers, client_ip, path=request.url.path, method=request.method
         )
+
+    def _resolve_xfcc_allowed_callers(self) -> Optional[Set[str]]:
+        """Resolve allowed SPIFFE callers for Envoy loopback XFCC verification."""
+        explicit = getattr(self, "allowed_callers", None)
+        if explicit is not None:
+            return set(explicit)
+
+        validator = getattr(self, "spiffe_validator", None) or getattr(
+            self, "_spiffe_validator", None
+        )
+        if validator is not None and getattr(validator, "allowed_callers", None) is not None:
+            return set(validator.allowed_callers)
+
+        raw_env = os.getenv("ENVOY_XFCC_ALLOWED_CALLERS", "").strip()
+        if raw_env:
+            trust_domain = (
+                os.getenv("SPIFFE_TRUST_DOMAIN") or "trulay.co"
+            ).strip() or "trulay.co"
+            parsed: Set[str] = set()
+            for part in raw_env.split(","):
+                item = part.strip()
+                if not item:
+                    continue
+                if "{trust_domain}" in item:
+                    item = item.replace("{trust_domain}", trust_domain)
+                parsed.add(item)
+            return parsed
+
+        service_name = (
+            getattr(self, "service_name", None) or os.getenv("SERVICE_NAME", "")
+        ).strip()
+        if service_name:
+            try:
+                from smsly_core.spiffe_auth import (
+                    DEFAULT_ALLOWED_CALLERS,
+                    _load_communication_rules,
+                    get_allowed_callers,
+                )
+
+                if os.getenv("COMMUNICATION_RULES_PATH", "").strip():
+                    rules = _load_communication_rules()
+                    if service_name in rules:
+                        return set(rules[service_name])
+                    return None
+                if service_name in DEFAULT_ALLOWED_CALLERS:
+                    return set(get_allowed_callers(service_name))
+                callers = get_allowed_callers(service_name)
+                if callers:
+                    return set(callers)
+            except Exception:
+                return None
+
+        return None
 
     async def _increment_attempts_async(self, ip: str) -> int:
         if self._redis:
@@ -490,12 +523,7 @@ class DirectAccessProtectionMiddleware:
             return
 
         path = scope.get("path") or "/"
-        _env = os.getenv("ENVIRONMENT", "").strip().lower()
-        _is_test_bypass = _env not in ("production", "staging", "prod") and (
-            os.getenv("TESTING") == "true"
-            or _env in ("test", "testing")
-        )
-        if path in self.excluded_paths or _is_test_bypass:
+        if path in self.excluded_paths or _is_test_bypass_env():
             await self.app(scope, receive, send)
             return
 
@@ -539,7 +567,9 @@ class DirectAccessProtectionMiddleware:
             )
 
         from smsly_core.spiffe_auth import verify_envoy_loopback_xfcc
-        if self._verify_attested_mesh_headers(headers, client_ip, path) or verify_envoy_loopback_xfcc(scope):
+        if self._verify_attested_mesh_headers(headers, client_ip, path, method=scope.get("method", "")) or verify_envoy_loopback_xfcc(
+            scope, allowed_callers=self._resolve_xfcc_allowed_callers()
+        ):
             await self.app(scope, receive, send)
             return
 
@@ -633,12 +663,7 @@ class DirectAccessProtectionMiddleware:
         path = request.url.path
 
         # Allow health checks and metrics (needed for orchestrators)
-        _env = os.getenv("ENVIRONMENT", "").strip().lower()
-        _is_test_bypass = _env not in ("production", "staging", "prod") and (
-            os.getenv("TESTING") == "true"
-            or _env in ("test", "testing")
-        )
-        if path in self.excluded_paths or _is_test_bypass:
+        if path in self.excluded_paths or _is_test_bypass_env():
             return await call_next(request)
 
         # mTLS listeners (:8443 ingest) authenticate callers via SPIFFE
@@ -685,7 +710,9 @@ class DirectAccessProtectionMiddleware:
         # are warned then blacklisted (2026-09-28: platform blacklisted
         # itself calling rate-limit/policy through the mesh).
         from smsly_core.spiffe_auth import verify_envoy_loopback_xfcc
-        if self._verify_attested_mesh(request, client_ip) or verify_envoy_loopback_xfcc(request):
+        if self._verify_attested_mesh(request, client_ip) or verify_envoy_loopback_xfcc(
+            request, allowed_callers=self._resolve_xfcc_allowed_callers()
+        ):
             return await call_next(request)
         
         # =========================================================================
@@ -816,4 +843,7 @@ def get_direct_access_stats(redis_client, max_keys: int = 10_000) -> dict:
             ]
         }
     except Exception as e:
-        return {"error": str(e)}
+        logger.error(
+            "direct_access_stats_failed", error_type=type(e).__name__
+        )
+        return {"error": "Internal server error"}

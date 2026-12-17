@@ -14,6 +14,10 @@ import structlog
 
 logger = structlog.get_logger(__name__)
 
+# Frozen Wave 5A must match database.py:50-51.
+_PROD_ENVS = {"production", "staging", "prod"}
+_DEV_ENVS = {"test", "testing", "dev", "development", "local"}
+
 
 class SecurityHeadersMiddleware:
     """
@@ -91,7 +95,7 @@ class SanitizedErrorMiddleware(BaseHTTPMiddleware):
     
     def __init__(self, app, environment: str = "production"):
         super().__init__(app)
-        self.is_production = environment.lower() in ("production", "prod", "staging")
+        self.is_production = environment.strip().lower() not in _DEV_ENVS
     
     async def dispatch(
         self,

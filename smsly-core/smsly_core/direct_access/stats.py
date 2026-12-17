@@ -4,6 +4,10 @@ Direct Access Statistics
 Functions for retrieving direct access attempt statistics.
 """
 
+import structlog
+
+logger = structlog.get_logger(__name__)
+
 
 def get_direct_access_stats(redis_client, max_keys: int = 10_000) -> dict:
     """
@@ -37,4 +41,7 @@ def get_direct_access_stats(redis_client, max_keys: int = 10_000) -> dict:
             ]
         }
     except Exception as e:
-        return {"error": str(e)}
+        logger.error(
+            "direct_access_stats_failed", error_type=type(e).__name__
+        )
+        return {"error": "Internal server error"}
