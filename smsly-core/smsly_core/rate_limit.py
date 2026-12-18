@@ -13,6 +13,14 @@ import structlog
 logger = structlog.get_logger(__name__)
 
 
+def _is_noscript_error(exc: BaseException) -> bool:
+    return (
+        any(cls.__name__ == "NoScriptError" for cls in type(exc).__mro__)
+        or "NOSCRIPT" in str(exc).upper()
+        or "NO MATCHING SCRIPT" in str(exc).upper()
+    )
+
+
 class RateLimitResult(str, Enum):
     ALLOWED = "allowed"
     BLOCKED = "blocked"
@@ -195,14 +203,28 @@ class RedisRateLimiter:
         
         try:
             script_sha = await self._ensure_script()
-            result = await self.redis.evalsha(
-                script_sha,
-                1,
-                key,
-                self.rate,
-                self.window,
-                now,
-            )
+            try:
+                result = await self.redis.evalsha(
+                    script_sha,
+                    1,
+                    key,
+                    self.rate,
+                    self.window,
+                    now,
+                )
+            except Exception as eval_exc:
+                if not _is_noscript_error(eval_exc):
+                    raise
+                self._script_sha = None
+                script_sha = await self._ensure_script()
+                result = await self.redis.evalsha(
+                    script_sha,
+                    1,
+                    key,
+                    self.rate,
+                    self.window,
+                    now,
+                )
             
             allowed, remaining, limit, reset_at, retry_after = result
             
