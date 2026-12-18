@@ -97,6 +97,13 @@ _default_pool_config: Dict[str, Any] = {
 }
 
 
+def _default_pg_ssl_context() -> ssl.SSLContext:
+    cafile = (os.getenv("PGSSLROOTCERT") or os.getenv("DATABASE_SSL_CA") or "").strip()
+    if cafile and os.path.isfile(cafile):
+        return ssl.create_default_context(cafile=cafile)
+    return ssl.create_default_context()
+
+
 def prepare_asyncpg_url_and_ssl(raw_url: str) -> tuple[str, Optional[object]]:
     """Translate libpq ``postgresql://`` and ``?sslmode=`` query params for asyncpg."""
     normalized = raw_url.strip()
@@ -126,11 +133,11 @@ def prepare_asyncpg_url_and_ssl(raw_url: str) -> tuple[str, Optional[object]]:
                 raise ValueError("sslmode=disable is rejected in production-like environments (unset fails closed)")
             ssl_arg = False
         elif mode in ("verify-ca", "verify-full", "require"):
-            ssl_arg = ssl.create_default_context()
+            ssl_arg = _default_pg_ssl_context()
         elif mode in ("prefer", "allow"):
             if _is_prod_like() and not _insecure_dev:
                 raise ValueError(f"sslmode={mode} is rejected in production-like environments; use require/verify-full")
-            ssl_arg = ssl.create_default_context()
+            ssl_arg = _default_pg_ssl_context()
         else:
             raise ValueError(f"Unsupported sslmode: {mode!r}")
 
