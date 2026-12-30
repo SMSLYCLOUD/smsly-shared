@@ -46,7 +46,12 @@ def setup_cors(
         origins_str = os.getenv(env_var, "http://localhost:3000,http://127.0.0.1:3000")
         origins = [o.strip() for o in origins_str.split(",") if o.strip()]
     
-    # Validate: no wildcards in production
+    # Validate: credentialed wildcard CORS is unsafe (fail closed at startup)
+    if "*" in origins and allow_credentials:
+        raise ValueError(
+            "CORS wildcard origin '*' is not allowed with allow_credentials=True; "
+            "configure explicit origins or set allow_credentials=False for '*'."
+        )
     if "*" in origins:
         logger.warning(
             "CORS wildcard detected! This is insecure in production.",
@@ -64,7 +69,12 @@ def setup_cors(
             "Accept",
             "X-Request-ID",
             "X-Workspace-ID",
+            "X-Account-ID",
+            "X-Smsly-Account-Id",
+            "X-TRULAY-Account-Id",
             "X-Project-ID",
+            "X-Smsly-Project-Id",
+            "X-TRULAY-Project-Id",
             "X-TRULAY-KEY-ID",
             "X-TRULAY-SIGNATURE",
             "X-TRULAY-TIMESTAMP",
