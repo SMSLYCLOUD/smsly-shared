@@ -67,9 +67,9 @@ class SecurityHeadersMiddleware:
                     headers["X-Content-Type-Options"] = "nosniff"
                 headers["X-Frame-Options"] = self.frame_options
                 headers["X-XSS-Protection"] = "1; mode=block"
-                headers["Referrer-Policy"] = self.referrer_policy
+                headers.setdefault("Referrer-Policy", self.referrer_policy)
                 if "text/html" in headers.get("content-type", ""):
-                    headers["Content-Security-Policy"] = self.csp_policy
+                    headers.setdefault("Content-Security-Policy", self.csp_policy)
                 if self.enable_hsts:
                     headers["Strict-Transport-Security"] = (
                         f"max-age={self.hsts_max_age}; includeSubDomains"
