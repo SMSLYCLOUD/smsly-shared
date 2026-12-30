@@ -41,6 +41,7 @@ from __future__ import annotations
 import ipaddress
 import logging
 import os
+import re
 import socket
 import ssl
 import threading
@@ -161,6 +162,13 @@ def _is_cert_valid_now(cert_path: Path) -> bool:
         return False
 
 
+def _is_readable_file(path: Path) -> bool:
+    try:
+        return path.is_file() and os.access(path, os.R_OK)
+    except OSError:
+        return False
+
+
 def _resolve_svid_files() -> Optional[tuple[Path, Path, Path]]:
     """Locate (cert, key, bundle), skipping expired leaf certs when a valid fallback exists."""
     env_dir_raw = os.getenv("SPIFFE_SVID_DIR", "").strip()
@@ -191,6 +199,17 @@ def _resolve_svid_files() -> Optional[tuple[Path, Path, Path]]:
         if d not in dirs:
             dirs.append(d)
 
+    service_name = os.getenv("SERVICE_NAME", "").strip()
+    service_name_safe = bool(
+        re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9_.-]{0,127}", service_name)
+        and ".." not in service_name
+    )
+    if service_name_safe:
+        for d in dirs:
+            svc_dir = d / service_name
+            for c_cert, c_key, c_bundle in candidates:
+                ordered.append((svc_dir / c_cert, svc_dir / c_key, svc_dir / c_bundle))
+
     for d in dirs:
         for c_cert, c_key, c_bundle in candidates:
             ordered.append((d / c_cert, d / c_key, d / c_bundle))
@@ -201,10 +220,13 @@ def _resolve_svid_files() -> Optional[tuple[Path, Path, Path]]:
         if triple in seen:
             continue
         seen.add(triple)
-        if all(p.is_file() for p in triple):
+        if all(_is_readable_file(p) for p in triple):
             if _is_cert_valid_now(triple[0]):
                 return triple
             existing.append(triple)
+        elif all(p.is_file() for p in triple):
+            logger.debug("spiffe_svid_unreadable_skip cert=%s key=%s bundle=%s", triple[0], triple[1], triple[2])
+            continue
 
     if existing:
         if _is_prod_like_env():
