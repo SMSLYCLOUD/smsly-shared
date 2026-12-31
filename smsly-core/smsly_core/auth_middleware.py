@@ -64,6 +64,7 @@ _BYPASS_PATHS = frozenset({
     "/.well-known/openid-configuration",
     "/.well-known/openapi.json",
     "/v1/jwks",
+    "/v1/backoffice/jwks",
     "/openapi.json",
 })
 
