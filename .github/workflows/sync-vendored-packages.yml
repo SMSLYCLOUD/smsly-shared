@@ -25,7 +25,7 @@
 #   2. On the app page: note the App ID, then "Generate a private key"
 #      (downloads a .pem file)
 #   3. Install the app on the org -> "Only select repositories" ->
-#      the three consumer repos listed above
+#      all nine consumer repos listed above
 #   4. This repo -> Settings -> Secrets and variables -> Actions:
 #      - APP_ID           = the App ID number
 #      - APP_PRIVATE_KEY  = full contents of the downloaded .pem
